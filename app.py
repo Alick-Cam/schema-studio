@@ -8,6 +8,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+from layout import auto_layout as arrange_diagram, bridged_segment, segment_crossing
 from model import Attribute, Diagram, Entity, Relationship
 from postgres_import import import_postgres
 
@@ -161,6 +162,10 @@ class ModelerApp:
         self.resize_entity: str | None = None
         self.resize_origin: tuple[float, float, float, float] | None = None
         self.resize_snapshot: str | None = None
+        self.drag_vertex: tuple[str, int] | None = None
+        self.drag_vertex_snapshot: str | None = None
+        self.pending_bend: tuple[str, int, int, int] | None = None
+        self.pending_bend_snapshot: str | None = None
         self.relation_start: str | None = None
         self.relation_mode = False
         self.preview_line: int | None = None
@@ -188,6 +193,7 @@ class ModelerApp:
         self.zoom_label.pack(side="right")
         ttk.Button(toolbar, text="+", width=3, command=lambda: self.set_zoom(self.zoom * 1.2)).pack(side="right", padx=2)
         ttk.Button(toolbar, text="Fit", command=self.fit_view).pack(side="right", padx=8)
+        ttk.Button(toolbar, text="Auto Layout", command=self.auto_layout).pack(side="right", padx=(0, 4))
 
         body = ttk.PanedWindow(self.root, orient="horizontal")
         body.pack(fill="both", expand=True)
@@ -220,8 +226,15 @@ class ModelerApp:
         self.canvas.bind("<ButtonPress-1>", self._canvas_press)
         self.canvas.bind("<B1-Motion>", self._canvas_motion)
         self.canvas.bind("<ButtonRelease-1>", self._canvas_release)
+        self.canvas.bind("<Double-Button-1>", self._canvas_double_click)
+        self.canvas.bind("<Motion>", self._canvas_hover)
         self.canvas.bind("<Button-3>", self._context_menu)
-        self.canvas.bind("<Control-MouseWheel>", self._wheel_zoom)
+        self.canvas.bind("<ButtonPress-2>", self._pan_press)
+        self.canvas.bind("<B2-Motion>", self._pan_motion)
+        self.canvas.bind("<ButtonRelease-2>", self._pan_release)
+        self.canvas.bind("<MouseWheel>", self._wheel_zoom)
+        self.canvas.bind("<Button-4>", lambda event: self._wheel_zoom(event, 1))
+        self.canvas.bind("<Button-5>", lambda event: self._wheel_zoom(event, -1))
 
         self.inspector = ttk.Frame(body, width=285, padding=12)
         body.add(self.inspector, weight=0)
@@ -372,6 +385,38 @@ class ModelerApp:
     def _screen(self, x: float, y: float) -> tuple[float, float]:
         return x * self.zoom, y * self.zoom
 
+    @staticmethod
+    def _entity_anchor(entity: Entity, toward: tuple[float, float]) -> tuple[float, float]:
+        height = card_height(entity)
+        cx = entity.x + entity.width / 2
+        cy = entity.y + height / 2
+        dx, dy = toward[0] - cx, toward[1] - cy
+        if abs(dx) * height >= abs(dy) * entity.width:
+            return (entity.x + entity.width if dx >= 0 else entity.x, cy)
+        return (cx, entity.y + height if dy >= 0 else entity.y)
+
+    def _relation_path(self, relation: Relationship) -> list[tuple[float, float]]:
+        source = self.diagram.entity(relation.source_id)
+        target = self.diagram.entity(relation.target_id)
+        if not source or not target:
+            return []
+        vertices = [tuple(point) for point in relation.vertices]
+        source_center = (source.x + source.width / 2, source.y + card_height(source) / 2)
+        target_center = (target.x + target.width / 2, target.y + card_height(target) / 2)
+        return [self._entity_anchor(source, vertices[0] if vertices else target_center),
+                *vertices,
+                self._entity_anchor(target, vertices[-1] if vertices else source_center)]
+
+    def _nearest_segment(self, relation: Relationship, x: float, y: float) -> int:
+        points = self._relation_path(relation)
+        distances = []
+        for (ax, ay), (bx, by) in zip(points, points[1:]):
+            length_squared = (bx - ax) ** 2 + (by - ay) ** 2
+            fraction = 0 if not length_squared else max(0, min(1, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / length_squared))
+            distances.append((x - ax - fraction * (bx - ax)) ** 2 +
+                             (y - ay - fraction * (by - ay)) ** 2)
+        return min(range(len(distances)), key=distances.__getitem__) if distances else 0
+
     def _tag_at(self, event) -> tuple[str | None, str | None]:
         items = self.canvas.find_overlapping(self.canvas.canvasx(event.x) - 2,
                                              self.canvas.canvasy(event.y) - 2,
@@ -383,6 +428,8 @@ class ModelerApp:
                     return "connector", tag.split(":", 1)[1]
                 if tag.startswith("resize:"):
                     return "resize", tag.split(":", 1)[1]
+                if tag.startswith("vertex:"):
+                    return "vertex", tag.split(":", 1)[1]
                 if tag.startswith("entity:"):
                     return "entity", tag.split(":", 1)[1]
                 if tag.startswith("relation:"):
@@ -448,10 +495,22 @@ class ModelerApp:
             self.selected_relationship = None
             self.relation_mode = False
             self.relation_start = None
+            self.preview_line = None
             x, y = self._world(event)
             self.resize_entity = item_id
             self.resize_origin = (x, y, entity.width, card_height(entity))
             self.resize_snapshot = self._snapshot()
+            self.render()
+            return
+        if kind == "vertex":
+            relation_id, index = item_id.rsplit(":", 1)
+            self.selected_entity = None
+            self.selected_relationship = relation_id
+            self.relation_mode = False
+            self.relation_start = None
+            self.preview_line = None
+            self.drag_vertex = (relation_id, int(index))
+            self.drag_vertex_snapshot = self._snapshot()
             self.render()
             return
         if kind == "connector":
@@ -481,13 +540,25 @@ class ModelerApp:
         elif kind == "relation":
             self.selected_entity = None
             self.selected_relationship = item_id
+            self.relation_mode = False
+            self.relation_start = None
+            self.preview_line = None
+            relation = next((r for r in self.diagram.relationships if r.id == item_id), None)
+            if relation:
+                x, y = self._world(event)
+                self.pending_bend = (item_id, self._nearest_segment(relation, x, y), event.x, event.y)
+                self.pending_bend_snapshot = self._snapshot()
             self.render()
         else:
             self.selected_entity = None
             self.selected_relationship = None
-            self.panning = True
-            self.canvas.scan_mark(event.x, event.y)
+            self.relation_mode = False
+            self.relation_start = None
+            if self.preview_line:
+                self.canvas.delete(self.preview_line)
+                self.preview_line = None
             self.render()
+            self._pan_press(event)
 
     def _canvas_motion(self, event) -> None:
         if self.resize_entity and self.resize_origin:
@@ -497,6 +568,28 @@ class ModelerApp:
                 start_x, start_y, start_width, start_height = self.resize_origin
                 entity.width = max(MIN_CARD_WIDTH, start_width + x - start_x)
                 entity.height = max(minimum_card_height(entity), start_height + y - start_y)
+                self.render(update_inspector=False)
+                self.canvas.configure(cursor="size_nw_se")
+            return
+        if self.pending_bend:
+            relation_id, index, start_x, start_y = self.pending_bend
+            if (event.x - start_x) ** 2 + (event.y - start_y) ** 2 >= 25:
+                relation = next((r for r in self.diagram.relationships if r.id == relation_id), None)
+                if relation:
+                    x, y = self._world(event)
+                    relation.vertices.insert(index, [max(0, x), max(0, y)])
+                    self.drag_vertex = (relation_id, index)
+                    self.drag_vertex_snapshot = self.pending_bend_snapshot
+                    self.render(update_inspector=False)
+                self.pending_bend = None
+                self.pending_bend_snapshot = None
+            return
+        if self.drag_vertex:
+            relation_id, index = self.drag_vertex
+            relation = next((r for r in self.diagram.relationships if r.id == relation_id), None)
+            if relation and index < len(relation.vertices):
+                x, y = self._world(event)
+                relation.vertices[index] = [max(0, x), max(0, y)]
                 self.render(update_inspector=False)
             return
         if self.relation_start:
@@ -528,6 +621,19 @@ class ModelerApp:
             self.resize_origin = None
             self.resize_snapshot = None
             self.render()
+            self._canvas_hover(event)
+            return
+        if self.drag_vertex:
+            if self.drag_vertex_snapshot and self._snapshot() != self.drag_vertex_snapshot:
+                self._record(self.drag_vertex_snapshot)
+            self.drag_vertex = None
+            self.drag_vertex_snapshot = None
+            self.render()
+            self._canvas_hover(event)
+            return
+        if self.pending_bend:
+            self.pending_bend = None
+            self.pending_bend_snapshot = None
             return
         if self.relation_start:
             kind, item_id = self._tag_at(event)
@@ -545,6 +651,36 @@ class ModelerApp:
         self.drag_origin = None
         self.drag_snapshot = None
         self.panning = False
+        self._canvas_hover(event)
+
+    def _canvas_double_click(self, event) -> None:
+        kind, item_id = self._tag_at(event)
+        if kind == "relation":
+            self.pending_bend = None
+            self.pending_bend_snapshot = None
+            x, y = self._world(event)
+            self.add_vertex(item_id, x, y)
+
+    def add_vertex(self, relation_id: str, x: float, y: float) -> None:
+        relation = next((r for r in self.diagram.relationships if r.id == relation_id), None)
+        if not relation:
+            return
+        index = self._nearest_segment(relation, x, y)
+        self._record()
+        relation.vertices.insert(index, [max(0, x), max(0, y)])
+        self.selected_entity = None
+        self.selected_relationship = relation_id
+        self.render()
+
+    def remove_vertex(self, relation_id: str, index: int) -> None:
+        relation = next((r for r in self.diagram.relationships if r.id == relation_id), None)
+        if not relation or index >= len(relation.vertices):
+            return
+        self._record()
+        relation.vertices.pop(index)
+        self.selected_entity = None
+        self.selected_relationship = relation_id
+        self.render()
 
     def _add_relation(self, source_id: str, target_id: str) -> None:
         if not self.diagram.entity(source_id) or not self.diagram.entity(target_id):
@@ -562,14 +698,25 @@ class ModelerApp:
         if kind == "entity":
             self.selected_entity = item_id
             self.selected_relationship = None
+        elif kind in ("relation", "vertex"):
+            self.selected_entity = None
+            self.selected_relationship = item_id if kind == "relation" else item_id.rsplit(":", 1)[0]
         menu = tk.Menu(self.root, tearoff=False)
         x, y = self._world(event)
-        menu.add_command(label="Add entity here", command=lambda: self.add_entity(x, y))
+        if kind == "vertex":
+            relation_id, index = item_id.rsplit(":", 1)
+            menu.add_command(label="Remove bend", command=lambda: self.remove_vertex(relation_id, int(index)))
+        elif kind == "relation":
+            menu.add_command(label="Add bend here", command=lambda: self.add_vertex(item_id, x, y))
+            menu.add_command(label="Delete relationship", command=self.delete_selected)
+        else:
+            menu.add_command(label="Add entity here", command=lambda: self.add_entity(x, y))
         if kind == "entity":
             menu.add_command(label="Add attribute", command=self.add_attribute)
             menu.add_command(label="Start relationship", command=self.start_relationship)
             menu.add_separator()
             menu.add_command(label="Delete entity", command=self.delete_selected)
+        self.render()
         menu.tk_popup(event.x_root, event.y_root)
 
     def delete_selected(self) -> None:
@@ -593,20 +740,69 @@ class ModelerApp:
             self.selected_relationship = None
             self.render(update_tree=False)
 
-    def _wheel_zoom(self, event) -> None:
-        self.set_zoom(self.zoom * (1.12 if event.delta > 0 else 1 / 1.12))
+    def _canvas_hover(self, event) -> None:
+        if self.resize_entity:
+            cursor = "size_nw_se"
+        elif self.drag_vertex or self.panning:
+            cursor = "fleur"
+        else:
+            kind, _ = self._tag_at(event)
+            cursor = "size_nw_se" if kind == "resize" else "fleur" if kind in ("entity", "vertex") else "hand2" if kind == "relation" else "fleur"
+        self.canvas.configure(cursor=cursor)
+
+    def _pan_press(self, event) -> None:
+        self.panning = True
+        self.canvas.scan_mark(event.x, event.y)
+        self.canvas.configure(cursor="fleur")
+
+    def _pan_motion(self, event) -> None:
+        if self.panning:
+            self.canvas.scan_dragto(event.x, event.y, gain=1)
+
+    def _pan_release(self, event) -> None:
+        self.panning = False
+        self._canvas_hover(event)
+
+    def _wheel_zoom(self, event, direction: int | None = None) -> str:
+        steps = direction if direction is not None else event.delta / 120
+        if steps:
+            self._zoom_at(self.zoom * 1.12 ** steps, event.x, event.y)
+        return "break"
+
+    def _zoom_at(self, value: float, x: float, y: float) -> None:
+        new_zoom = max(0.35, min(2.5, value))
+        if new_zoom == self.zoom:
+            return
+        world_x = self.canvas.canvasx(x) / self.zoom
+        world_y = self.canvas.canvasy(y) / self.zoom
+        self.zoom = new_zoom
+        self.render(update_inspector=False)
+        left, top, right, bottom = map(float, self.canvas.cget("scrollregion").split())
+        self.canvas.xview_moveto((world_x * new_zoom - x - left) / (right - left))
+        self.canvas.yview_moveto((world_y * new_zoom - y - top) / (bottom - top))
 
     def set_zoom(self, value: float) -> None:
-        self.zoom = max(0.35, min(2.5, value))
-        self.render(update_inspector=False)
+        self._zoom_at(value, self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2)
+
+    def auto_layout(self) -> None:
+        if not self.diagram.entities:
+            return
+        before = self._snapshot()
+        arrange_diagram(self.diagram, card_height)
+        if self._snapshot() != before:
+            self._record(before)
+        self.fit_view()
+        self.render()
 
     def fit_view(self) -> None:
         if not self.diagram.entities:
             self.canvas.xview_moveto(0)
             self.canvas.yview_moveto(0)
             return
-        max_x = max(e.x + e.width for e in self.diagram.entities) + 80
-        max_y = max(e.y + card_height(e) for e in self.diagram.entities) + 80
+        max_x = max([e.x + e.width for e in self.diagram.entities] +
+                    [point[0] for relation in self.diagram.relationships for point in relation.vertices]) + 80
+        max_y = max([e.y + card_height(e) for e in self.diagram.entities] +
+                    [point[1] for relation in self.diagram.relationships for point in relation.vertices]) + 80
         self.zoom = max(0.35, min(1.3, self.canvas.winfo_width() / max_x,
                                   self.canvas.winfo_height() / max_y))
         self.render(update_inspector=False)
@@ -615,8 +811,10 @@ class ModelerApp:
 
     def render(self, *, update_inspector: bool = True, update_tree: bool = True) -> None:
         self.canvas.delete("all")
-        extent_x = max((e.x + e.width for e in self.diagram.entities), default=1400) + 400
-        extent_y = max((e.y + card_height(e) for e in self.diagram.entities), default=900) + 400
+        extent_x = max([e.x + e.width for e in self.diagram.entities] +
+                       [point[0] for relation in self.diagram.relationships for point in relation.vertices] + [1000]) + 400
+        extent_y = max([e.y + card_height(e) for e in self.diagram.entities] +
+                       [point[1] for relation in self.diagram.relationships for point in relation.vertices] + [500]) + 400
         width = max(1400, extent_x) * self.zoom
         height = max(900, extent_y) * self.zoom
         step = max(16, int(24 * self.zoom))
@@ -625,22 +823,52 @@ class ModelerApp:
         for y in range(0, int(height), step):
             self.canvas.create_line(0, y, width, y, fill="#eaf0f7")
         self.canvas.configure(scrollregion=(0, 0, width, height))
+        previous_paths: list[list[tuple[float, float]]] = []
         for relation in self.diagram.relationships:
-            source = self.diagram.entity(relation.source_id)
-            target = self.diagram.entity(relation.target_id)
-            if not source or not target:
+            points = [self._screen(x, y) for x, y in self._relation_path(relation)]
+            if len(points) < 2:
                 continue
-            sx, sy, tx, ty = self._relation_points(source, target)
             color = "#2563c9" if relation.id == self.selected_relationship else "#7b8ca5"
             tag = f"relation:{relation.id}"
-            self.canvas.create_line(sx, sy, tx, ty, fill=color, width=3 if relation.id == self.selected_relationship else 2,
-                                    arrow=tk.LAST, smooth=True, tags=(tag,))
-            mid_x, mid_y = (sx + tx) / 2, (sy + ty) / 2
-            if relation.name:
-                self.canvas.create_text(mid_x, mid_y - 9, text=relation.name[:28],
-                                        fill="#52657f", font=("Segoe UI", max(8, int(9 * self.zoom))), tags=(tag,))
+            for start, end in zip(points, points[1:]):
+                crossings = [fraction for path in previous_paths
+                             for other_start, other_end in zip(path, path[1:])
+                             if (fraction := segment_crossing(start, end, other_start, other_end)) is not None]
+                for piece in bridged_segment(start, end, crossings, max(6, 8 * self.zoom)):
+                    if len(piece) > 2:
+                        self.canvas.create_line(*piece[0], *piece[-1], fill="#f5f8fc",
+                                                width=9, capstyle=tk.ROUND, tags=(tag,))
+                    self.canvas.create_line(*(coordinate for point in piece for coordinate in point),
+                                            fill=color, width=4 if relation.id == self.selected_relationship else 3,
+                                            joinstyle=tk.ROUND, capstyle=tk.ROUND, tags=(tag,))
+            previous_paths.append(points)
+            self._draw_cardinality(points[0], points[1], relation.source_cardinality, color, tag)
+            self._draw_cardinality(points[-1], points[-2], relation.target_cardinality, color, tag)
+            lengths = [math.dist(start, end) for start, end in zip(points, points[1:])]
+            halfway = sum(lengths) / 2
+            mid_x, mid_y = points[0]
+            for (ax, ay), (bx, by), length in zip(points, points[1:], lengths):
+                if halfway <= length:
+                    fraction = halfway / length if length else 0
+                    mid_x, mid_y = ax + fraction * (bx - ax), ay + fraction * (by - ay)
+                    break
+                halfway -= length
+            source_mark = "1" if relation.source_cardinality == "one" else "N"
+            target_mark = "1" if relation.target_cardinality == "one" else "N"
+            label = f"{relation.name[:22]}  ({source_mark}:{target_mark})" if relation.name else f"{source_mark}:{target_mark}"
+            self.canvas.create_text(mid_x, mid_y - 12, text=label,
+                                    fill="#52657f", font=("Segoe UI", max(8, int(9 * self.zoom))), tags=(tag,))
         for entity in self.diagram.entities:
             self._draw_entity(entity)
+        if self.selected_relationship:
+            relation = next((r for r in self.diagram.relationships if r.id == self.selected_relationship), None)
+            if relation:
+                for index, (x, y) in enumerate(relation.vertices):
+                    sx, sy = self._screen(x, y)
+                    radius = max(6, 7 * self.zoom)
+                    self.canvas.create_oval(sx - radius, sy - radius, sx + radius, sy + radius,
+                                            fill="#ffffff", outline="#2563c9", width=2,
+                                            tags=(f"vertex:{relation.id}:{index}",))
         if not self.diagram.entities:
             self.canvas.create_text(self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2,
                                     text="Add an entity or import a PostgreSQL schema to begin",
@@ -654,20 +882,26 @@ class ModelerApp:
         self.status.configure(text=f"{len(self.diagram.entities)} entities  •  {len(self.diagram.relationships)} relationships"
                               + (f"  •  {self.diagram.imported_from}" if self.diagram.imported_from else ""))
 
-    def _relation_points(self, source: Entity, target: Entity) -> tuple[float, float, float, float]:
-        scx = source.x + source.width / 2
-        tcx = target.x + target.width / 2
-        if scx <= tcx:
-            sx = source.x + source.width
-            tx = target.x
+    def _draw_cardinality(self, endpoint: tuple[float, float], neighbor: tuple[float, float],
+                          cardinality: str, color: str, tag: str) -> None:
+        ex, ey = endpoint
+        dx, dy = neighbor[0] - ex, neighbor[1] - ey
+        length = math.hypot(dx, dy) or 1
+        ux, uy = dx / length, dy / length
+        px, py = -uy, ux
+        size = max(7, 9 * self.zoom)
+        if cardinality == "one":
+            cx, cy = ex + ux * size, ey + uy * size
+            self.canvas.create_line(cx - px * size * 0.7, cy - py * size * 0.7,
+                                    cx + px * size * 0.7, cy + py * size * 0.7,
+                                    fill=color, width=2, tags=(tag,))
         else:
-            sx = source.x
-            tx = target.x + target.width
-        sy = source.y + card_height(source) / 2
-        ty = target.y + card_height(target) / 2
-        sx, sy = self._screen(sx, sy)
-        tx, ty = self._screen(tx, ty)
-        return sx, sy, tx, ty
+            base_x, base_y = ex + ux * size * 1.5, ey + uy * size * 1.5
+            for offset in (-1, 0, 1):
+                self.canvas.create_line(base_x, base_y,
+                                        ex + px * size * 0.8 * offset,
+                                        ey + py * size * 0.8 * offset,
+                                        fill=color, width=2, tags=(tag,))
 
     def _draw_entity(self, entity: Entity) -> None:
         x1, y1 = self._screen(entity.x, entity.y)
@@ -741,7 +975,7 @@ class ModelerApp:
         ttk.Label(self.inspector_content, text="Select an entity or relationship\nto edit its properties.",
                   foreground="#66788f").pack(anchor="w")
         ttk.Label(self.inspector_content,
-                  text="Tip: drag an entity to move it. Drag its blue connector to another entity to link them.",
+                  text="Tip: drag empty space to pan and scroll to zoom. Drag an entity to move it, or its blue connector to link it.",
                   wraplength=245, foreground="#66788f").pack(anchor="w", pady=(20, 0))
 
     def _entity_inspector(self, entity: Entity) -> None:
@@ -853,12 +1087,23 @@ class ModelerApp:
         ttk.Label(self.inspector_content, text="Name").pack(anchor="w")
         name = tk.StringVar(value=relation.name)
         ttk.Entry(self.inspector_content, textvariable=name).pack(fill="x", pady=(2, 8))
-        def apply_name() -> None:
-            if relation.name != name.get().strip():
+        source_cardinality = tk.StringVar(value=relation.source_cardinality.title())
+        target_cardinality = tk.StringVar(value=relation.target_cardinality.title())
+        for label, variable in ((f"{source.name if source else 'Source'} end", source_cardinality),
+                                (f"{target.name if target else 'Target'} end", target_cardinality)):
+            ttk.Label(self.inspector_content, text=label).pack(anchor="w", pady=(10, 2))
+            ttk.Combobox(self.inspector_content, textvariable=variable, values=("One", "Many"),
+                         state="readonly").pack(fill="x")
+        def apply_details() -> None:
+            values = (name.get().strip(), source_cardinality.get().lower(), target_cardinality.get().lower())
+            if (relation.name, relation.source_cardinality, relation.target_cardinality) != values:
                 self._record()
-                relation.name = name.get().strip()
+                relation.name, relation.source_cardinality, relation.target_cardinality = values
                 self.render()
-        ttk.Button(self.inspector_content, text="Apply name", command=apply_name).pack(anchor="e")
+        ttk.Button(self.inspector_content, text="Apply relationship", command=apply_details).pack(anchor="e", pady=(12, 0))
+        ttk.Label(self.inspector_content,
+                  text="Drag the line to add a bend. Drag its dots to reshape it; right-click a dot to remove it.",
+                  wraplength=250, foreground="#66788f").pack(anchor="w", pady=(18, 0))
         if relation.source_attributes:
             ttk.Label(self.inspector_content, text=f"Mapped columns: {len(relation.source_attributes)}",
                       foreground="#617187").pack(anchor="w", pady=(18, 0))

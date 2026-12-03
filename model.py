@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import math
 from pathlib import Path
 from uuid import uuid4
 
@@ -45,6 +46,9 @@ class Relationship:
     source_id: str = ""
     target_id: str = ""
     name: str = ""
+    source_cardinality: str = "one"
+    target_cardinality: str = "many"
+    vertices: list[list[float]] = field(default_factory=list)
     source_attributes: list[str] = field(default_factory=list)
     target_attributes: list[str] = field(default_factory=list)
 
@@ -78,6 +82,12 @@ class Diagram:
         for relation in self.relationships:
             if relation.source_id not in ids or relation.target_id not in ids:
                 raise ValueError("A relationship refers to a missing entity")
+            if relation.source_cardinality not in ("one", "many") or relation.target_cardinality not in ("one", "many"):
+                raise ValueError("Invalid relationship cardinality")
+            if any(not isinstance(point, (list, tuple)) or len(point) != 2 or
+                   not all(isinstance(value, (int, float)) and math.isfinite(value) for value in point)
+                   for point in relation.vertices):
+                raise ValueError("Invalid relationship vertex")
 
     def to_dict(self) -> dict:
         self.validate()

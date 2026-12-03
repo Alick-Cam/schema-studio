@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from app import ModelerApp, card_height, minimum_card_height
+from layout import auto_layout, bridged_segment, segment_crossing
 from model import Attribute, Diagram, Entity, Relationship
 from postgres_import import build_diagram, import_postgres
 
@@ -14,7 +15,9 @@ class ModelTests(unittest.TestCase):
         first = Entity(name="orders", attributes=[Attribute(name="id", primary_key=True)])
         second = Entity(name="customers")
         diagram = Diagram(entities=[first, second], relationships=[
-            Relationship(source_id=first.id, target_id=second.id)
+            Relationship(source_id=first.id, target_id=second.id,
+                         source_cardinality="many", target_cardinality="many",
+                         vertices=[[350, 140], [480, 180]])
         ])
         with TemporaryDirectory() as folder:
             path = Path(folder) / "model.schema.json"
@@ -22,6 +25,9 @@ class ModelTests(unittest.TestCase):
             loaded = Diagram.load(path)
             self.assertEqual(loaded.entities[0].attributes[0].name, "id")
             self.assertEqual(len(loaded.relationships), 1)
+            self.assertEqual((loaded.relationships[0].source_cardinality,
+                              loaded.relationships[0].target_cardinality), ("many", "many"))
+            self.assertEqual(loaded.relationships[0].vertices, [[350, 140], [480, 180]])
             loaded.remove_entity(second.id)
             self.assertEqual(loaded.relationships, [])
 
@@ -46,11 +52,58 @@ class ModelTests(unittest.TestCase):
     def test_entity_size_controls_relationship_endpoints(self):
         source = Entity(x=10, y=20, width=400, height=170)
         target = Entity(x=600, y=100, width=180, height=120)
+        relation = Relationship(source_id=source.id, target_id=target.id)
         app = ModelerApp.__new__(ModelerApp)
         app.zoom = 1
-        self.assertEqual(app._relation_points(source, target), (410, 105, 600, 160))
+        app.diagram = Diagram(entities=[source, target], relationships=[relation])
+        self.assertEqual(app._relation_path(relation), [(410, 105), (600, 160)])
+        relation.vertices = [[500, 350]]
+        self.assertEqual(app._relation_path(relation), [(210, 190), (500, 350), (690, 220)])
+        self.assertEqual(app._nearest_segment(relation, 600, 300), 1)
         source.attributes.extend(Attribute(name=f"column_{i}") for i in range(8))
         self.assertGreater(card_height(source), source.height)
+
+    def test_old_relationships_get_default_cardinality_and_no_bends(self):
+        first, second = Entity(), Entity()
+        raw = Diagram(entities=[first, second], relationships=[
+            Relationship(source_id=first.id, target_id=second.id)
+        ]).to_dict()
+        for field in ("source_cardinality", "target_cardinality", "vertices"):
+            del raw["relationships"][0][field]
+        relation = Diagram.from_dict(raw).relationships[0]
+        self.assertEqual((relation.source_cardinality, relation.target_cardinality, relation.vertices),
+                         ("one", "many", []))
+
+    def test_auto_layout_separates_entities_and_routes_relationships(self):
+        entities = [Entity(name=name, width=width, height=height) for name, width, height in (
+            ("customers", 320, 180), ("orders", 230, 130), ("items", 280, 230),
+            ("payments", 220, 120), ("unrelated", 400, 150))]
+        relationships = [Relationship(source_id=entities[source].id, target_id=entities[target].id)
+                         for source, target in ((0, 1), (1, 2), (1, 3), (0, 3))]
+        diagram = Diagram(entities=entities, relationships=relationships)
+        auto_layout(diagram, card_height)
+        for index, first in enumerate(entities):
+            for second in entities[index + 1:]:
+                self.assertTrue(first.x + first.width <= second.x or
+                                second.x + second.width <= first.x or
+                                first.y + card_height(first) <= second.y or
+                                second.y + card_height(second) <= first.y)
+        self.assertTrue(any(relation.vertices for relation in relationships))
+        self.assertGreater(entities[4].y, min(entity.y for entity in entities[:4]))
+        diagram.validate()
+        first_result = diagram.to_dict()
+        auto_layout(diagram, card_height)
+        self.assertEqual(diagram.to_dict(), first_result)
+
+    def test_crossing_bridge_joins_straight_segments(self):
+        self.assertEqual(segment_crossing((0, 0), (100, 0), (50, -20), (50, 20)), 0.5)
+        self.assertIsNone(segment_crossing((0, 0), (100, 0), (100, 0), (100, 20)))
+        pieces = bridged_segment((0, 0), (100, 0), [0.5], 8)
+        self.assertEqual(len(pieces), 3)
+        self.assertAlmostEqual(pieces[0][-1][0], pieces[1][0][0])
+        self.assertAlmostEqual(pieces[1][-1][0], pieces[2][0][0])
+        self.assertAlmostEqual(pieces[1][4][0], 50)
+        self.assertAlmostEqual(pieces[1][4][1], -8)
 
     def test_import_maps_composite_foreign_key_and_avoids_overlap(self):
         tables = [
@@ -83,6 +136,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(len(relation.target_attributes), 2)
         self.assertEqual(diagram.entities[4].id, relation.source_id)
         self.assertEqual(diagram.entities[0].id, relation.target_id)
+        self.assertEqual((relation.source_cardinality, relation.target_cardinality), ("many", "one"))
 
     def test_import_uses_read_only_session_and_closes_connection(self):
         class FakeConnection:

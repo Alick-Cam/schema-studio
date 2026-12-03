@@ -216,6 +216,7 @@ def build_diagram(tables: list[dict[str, str]], columns: list[dict[str, str]],
             continue
         diagram.relationships.append(Relationship(
             source_id=source.id, target_id=target.id, name=first["constraint_name"],
+            source_cardinality="many", target_cardinality="one",
             source_attributes=[attr_by_key[(r["source_oid"], r["source_attnum"])].id for r in rows
                                if (r["source_oid"], r["source_attnum"]) in attr_by_key],
             target_attributes=[attr_by_key[(r["target_oid"], r["target_attnum"])].id for r in rows
