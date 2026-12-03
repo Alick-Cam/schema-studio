@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -12,13 +13,18 @@ from postgres_import import import_postgres
 
 
 CARD_WIDTH = 250
+MIN_CARD_WIDTH = 180
 HEADER_HEIGHT = 38
 ROW_HEIGHT = 23
 CARD_PADDING = 15
 
 
-def card_height(entity: Entity) -> int:
+def minimum_card_height(entity: Entity) -> int:
     return HEADER_HEIGHT + max(1, len(entity.attributes)) * ROW_HEIGHT + CARD_PADDING
+
+
+def card_height(entity: Entity) -> float:
+    return max(minimum_card_height(entity), entity.height or 0)
 
 
 class AttributeDialog(tk.Toplevel):
@@ -152,6 +158,9 @@ class ModelerApp:
         self.drag_entity: str | None = None
         self.drag_origin: tuple[float, float, float, float] | None = None
         self.drag_snapshot: str | None = None
+        self.resize_entity: str | None = None
+        self.resize_origin: tuple[float, float, float, float] | None = None
+        self.resize_snapshot: str | None = None
         self.relation_start: str | None = None
         self.relation_mode = False
         self.preview_line: int | None = None
@@ -372,6 +381,8 @@ class ModelerApp:
             for tag in self.canvas.gettags(item):
                 if tag.startswith("connector:"):
                     return "connector", tag.split(":", 1)[1]
+                if tag.startswith("resize:"):
+                    return "resize", tag.split(":", 1)[1]
                 if tag.startswith("entity:"):
                     return "entity", tag.split(":", 1)[1]
                 if tag.startswith("relation:"):
@@ -429,6 +440,20 @@ class ModelerApp:
     def _canvas_press(self, event) -> None:
         self.canvas.focus_set()
         kind, item_id = self._tag_at(event)
+        if kind == "resize":
+            entity = self.diagram.entity(item_id)
+            if not entity:
+                return
+            self.selected_entity = item_id
+            self.selected_relationship = None
+            self.relation_mode = False
+            self.relation_start = None
+            x, y = self._world(event)
+            self.resize_entity = item_id
+            self.resize_origin = (x, y, entity.width, card_height(entity))
+            self.resize_snapshot = self._snapshot()
+            self.render()
+            return
         if kind == "connector":
             self.relation_mode = True
             self.relation_start = item_id
@@ -465,12 +490,21 @@ class ModelerApp:
             self.render()
 
     def _canvas_motion(self, event) -> None:
+        if self.resize_entity and self.resize_origin:
+            entity = self.diagram.entity(self.resize_entity)
+            if entity:
+                x, y = self._world(event)
+                start_x, start_y, start_width, start_height = self.resize_origin
+                entity.width = max(MIN_CARD_WIDTH, start_width + x - start_x)
+                entity.height = max(minimum_card_height(entity), start_height + y - start_y)
+                self.render(update_inspector=False)
+            return
         if self.relation_start:
             source = self.diagram.entity(self.relation_start)
             if source:
                 if self.preview_line:
                     self.canvas.delete(self.preview_line)
-                sx, sy = self._screen(source.x + CARD_WIDTH, source.y + HEADER_HEIGHT / 2)
+                sx, sy = self._screen(source.x + source.width, source.y + HEADER_HEIGHT / 2)
                 self.preview_line = self.canvas.create_line(sx, sy, self.canvas.canvasx(event.x),
                                                             self.canvas.canvasy(event.y), fill="#4677d4",
                                                             width=2, dash=(5, 3), arrow=tk.LAST)
@@ -487,6 +521,14 @@ class ModelerApp:
             self.canvas.scan_dragto(event.x, event.y, gain=1)
 
     def _canvas_release(self, event) -> None:
+        if self.resize_entity:
+            if self.resize_snapshot and self._snapshot() != self.resize_snapshot:
+                self._record(self.resize_snapshot)
+            self.resize_entity = None
+            self.resize_origin = None
+            self.resize_snapshot = None
+            self.render()
+            return
         if self.relation_start:
             kind, item_id = self._tag_at(event)
             if kind in ("entity", "connector") and item_id != self.relation_start:
@@ -563,7 +605,7 @@ class ModelerApp:
             self.canvas.xview_moveto(0)
             self.canvas.yview_moveto(0)
             return
-        max_x = max(e.x + CARD_WIDTH for e in self.diagram.entities) + 80
+        max_x = max(e.x + e.width for e in self.diagram.entities) + 80
         max_y = max(e.y + card_height(e) for e in self.diagram.entities) + 80
         self.zoom = max(0.35, min(1.3, self.canvas.winfo_width() / max_x,
                                   self.canvas.winfo_height() / max_y))
@@ -573,7 +615,7 @@ class ModelerApp:
 
     def render(self, *, update_inspector: bool = True, update_tree: bool = True) -> None:
         self.canvas.delete("all")
-        extent_x = max((e.x + CARD_WIDTH for e in self.diagram.entities), default=1400) + 400
+        extent_x = max((e.x + e.width for e in self.diagram.entities), default=1400) + 400
         extent_y = max((e.y + card_height(e) for e in self.diagram.entities), default=900) + 400
         width = max(1400, extent_x) * self.zoom
         height = max(900, extent_y) * self.zoom
@@ -613,14 +655,14 @@ class ModelerApp:
                               + (f"  •  {self.diagram.imported_from}" if self.diagram.imported_from else ""))
 
     def _relation_points(self, source: Entity, target: Entity) -> tuple[float, float, float, float]:
-        scx = source.x + CARD_WIDTH / 2
-        tcx = target.x + CARD_WIDTH / 2
+        scx = source.x + source.width / 2
+        tcx = target.x + target.width / 2
         if scx <= tcx:
-            sx = source.x + CARD_WIDTH
+            sx = source.x + source.width
             tx = target.x
         else:
             sx = source.x
-            tx = target.x + CARD_WIDTH
+            tx = target.x + target.width
         sy = source.y + card_height(source) / 2
         ty = target.y + card_height(target) / 2
         sx, sy = self._screen(sx, sy)
@@ -629,7 +671,7 @@ class ModelerApp:
 
     def _draw_entity(self, entity: Entity) -> None:
         x1, y1 = self._screen(entity.x, entity.y)
-        x2, y2 = self._screen(entity.x + CARD_WIDTH, entity.y + card_height(entity))
+        x2, y2 = self._screen(entity.x + entity.width, entity.y + card_height(entity))
         header_y = y1 + HEADER_HEIGHT * self.zoom
         selected = entity.id == self.selected_entity
         tag = f"entity:{entity.id}"
@@ -641,12 +683,15 @@ class ModelerApp:
         self.canvas.create_rectangle(x1, y1, x2, header_y, fill="#174b8c" if selected else "#315b90",
                                      outline="", tags=(tag,))
         self.canvas.create_text(x1 + 13 * self.zoom, y1 + 19 * self.zoom,
-                                text=entity.display_name[:32], anchor="w", fill="white",
+                                text=entity.display_name[:max(8, int((entity.width - 45) / 8))],
+                                anchor="w", fill="white",
                                 font=("Segoe UI", max(8, int(11 * self.zoom)), "bold"), tags=(tag,))
         if not entity.attributes:
             self.canvas.create_text(x1 + 13 * self.zoom, header_y + 15 * self.zoom,
                                     text="No attributes", anchor="w", fill="#8a9ab0",
                                     font=("Segoe UI", max(7, int(9 * self.zoom))), tags=(tag,))
+        type_chars = max(6, min(14, int(entity.width * 0.32 / 6)))
+        name_chars = max(5, int((entity.width - 65 - type_chars * 6) / 7))
         for index, attr in enumerate(entity.attributes):
             y = header_y + (index + 0.5) * ROW_HEIGHT * self.zoom
             if index % 2 == 1:
@@ -657,9 +702,9 @@ class ModelerApp:
             self.canvas.create_text(x1 + 12 * self.zoom, y, text=marker, anchor="w",
                                     fill="#d69924" if attr.primary_key else "#9caabd",
                                     font=("Segoe UI", max(8, int(10 * self.zoom))), tags=(tag,))
-            self.canvas.create_text(x1 + 30 * self.zoom, y, text=attr.name[:23], anchor="w",
+            self.canvas.create_text(x1 + 30 * self.zoom, y, text=attr.name[:name_chars], anchor="w",
                                     fill="#27384f", font=("Segoe UI", max(7, int(9 * self.zoom))), tags=(tag,))
-            self.canvas.create_text(x2 - 10 * self.zoom, y, text=attr.data_type[:14], anchor="e",
+            self.canvas.create_text(x2 - 10 * self.zoom, y, text=attr.data_type[:type_chars], anchor="e",
                                     fill="#6e7f96", font=("Segoe UI", max(7, int(8 * self.zoom))), tags=(tag,))
         cx = x2
         cy = y1 + 19 * self.zoom
@@ -667,6 +712,11 @@ class ModelerApp:
         self.canvas.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
                                 fill="#ffffff", outline="#2e6dd8", width=2,
                                 tags=(f"connector:{entity.id}",))
+        if selected:
+            grip = max(6, 8 * self.zoom)
+            self.canvas.create_rectangle(x2 - grip, y2 - grip, x2 + 2, y2 + 2,
+                                         fill="#ffffff", outline="#2e6dd8", width=2,
+                                         tags=(f"resize:{entity.id}",))
 
     def _refresh_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
@@ -699,19 +749,42 @@ class ModelerApp:
         name_var = tk.StringVar(value=entity.name)
         schema_var = tk.StringVar(value=entity.schema)
         note_var = tk.StringVar(value=entity.note)
+        width_var = tk.StringVar(value=f"{entity.width:g}")
+        height_var = tk.StringVar(value=f"{card_height(entity):g}")
         for label, variable in (("Name", name_var), ("Schema", schema_var), ("Note", note_var)):
             ttk.Label(self.inspector_content, text=label).pack(anchor="w", pady=(10, 2))
             ttk.Entry(self.inspector_content, textvariable=variable).pack(fill="x")
+        dimensions = ttk.Frame(self.inspector_content)
+        dimensions.pack(fill="x", pady=(10, 0))
+        for column, (label, variable) in enumerate((("Width", width_var), ("Height", height_var))):
+            group = ttk.Frame(dimensions)
+            group.pack(side="left", fill="x", expand=True, padx=(0, 6) if column == 0 else (6, 0))
+            ttk.Label(group, text=label).pack(anchor="w", pady=(0, 2))
+            ttk.Entry(group, textvariable=variable).pack(fill="x")
         def apply_details() -> None:
             if not name_var.get().strip():
                 messagebox.showerror("Entity name", "Enter an entity name.", parent=self.root)
                 return
-            changed = (entity.name, entity.schema, entity.note) != (name_var.get().strip(), schema_var.get().strip(), note_var.get().strip())
+            try:
+                width = float(width_var.get())
+                height = float(height_var.get())
+            except ValueError:
+                messagebox.showerror("Entity size", "Enter numeric width and height values.", parent=self.root)
+                return
+            minimum_height = minimum_card_height(entity)
+            if not math.isfinite(width) or not math.isfinite(height) or width < MIN_CARD_WIDTH or height < minimum_height:
+                messagebox.showerror("Entity size", f"Width must be at least {MIN_CARD_WIDTH} and height at least {minimum_height}.", parent=self.root)
+                return
+            changed = ((entity.name, entity.schema, entity.note, entity.width, card_height(entity)) !=
+                       (name_var.get().strip(), schema_var.get().strip(), note_var.get().strip(), width, height))
             if changed:
                 self._record()
                 entity.name = name_var.get().strip()
                 entity.schema = schema_var.get().strip()
                 entity.note = note_var.get().strip()
+                entity.width = width
+                if height != card_height(entity):
+                    entity.height = height
                 self.render()
         ttk.Button(self.inspector_content, text="Apply details", command=apply_details).pack(anchor="e", pady=(10, 20))
         ttk.Label(self.inspector_content, text="ATTRIBUTES", foreground="#617187").pack(anchor="w")

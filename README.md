@@ -18,7 +18,7 @@ To run from source:
    ```
 
 3. Click **Entity / table** in the left pane to add an entity, or drag it onto the canvas to place it. A new entity starts with an `id` primary-key attribute.
-4. Select the entity and use the **Properties** pane on the right to change its name, schema, or note. Click **Apply details** to keep those changes. Use **Add**, **Edit**, or **Remove** under **Attributes** to manage columns. Double-click an attribute to edit it.
+4. Select the entity and use the **Properties** pane on the right to change its name, schema, note, width, or height. Click **Apply details** to keep those changes. You can also drag the square handle at the entity's bottom-right corner to resize it. Height cannot be reduced below the space needed for its attributes. Use **Add**, **Edit**, or **Remove** under **Attributes** to manage columns. Double-click an attribute to edit it.
 5. Add another entity, then drag the small connector on one entity's header to the other to create a relationship. You can also click **Add relationship** and select the two entities. Select a relationship to rename or delete it in the **Properties** pane.
 6. Choose **File > Save** (or press Ctrl+S) to save your model. Choose **File > Open** (or press Ctrl+O) to reopen it later.
 
@@ -34,7 +34,7 @@ Import creates a new diagram from a one-time snapshot. To refresh it, import aga
 
 ## Model file format
 
-Schema Studio saves models as UTF-8 JSON files with the `.schema.json` extension, for example `shop.schema.json`. The file contains the diagram title, entities and their attributes and positions, relationships, and a `format_version` field (currently `1`). Use **File > Save as** to choose a different file name or location.
+Schema Studio saves models as UTF-8 JSON files with the `.schema.json` extension, for example `shop.schema.json`. The file contains the diagram title, entities and their attributes, positions, and sizes, relationships, and a `format_version` field (currently `1`). Use **File > Save as** to choose a different file name or location.
 
 ## Build and publish the Windows executable
 

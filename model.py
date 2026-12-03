@@ -29,6 +29,8 @@ class Entity:
     schema: str = ""
     x: float = 0
     y: float = 0
+    width: float = 250
+    height: float | None = None
     attributes: list[Attribute] = field(default_factory=list)
     note: str = ""
 

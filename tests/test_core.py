@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from app import ModelerApp, card_height, minimum_card_height
 from model import Attribute, Diagram, Entity, Relationship
 from postgres_import import build_diagram, import_postgres
 
@@ -23,6 +24,33 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(len(loaded.relationships), 1)
             loaded.remove_entity(second.id)
             self.assertEqual(loaded.relationships, [])
+
+    def test_entity_size_persists_and_old_models_keep_automatic_height(self):
+        entity = Entity(name="orders", width=420, height=190,
+                        attributes=[Attribute(name="id")])
+        diagram = Diagram(entities=[entity])
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "model.schema.json"
+            diagram.save(path)
+            loaded = Diagram.load(path)
+        self.assertEqual((loaded.entities[0].width, loaded.entities[0].height), (420, 190))
+
+        old_data = diagram.to_dict()
+        del old_data["entities"][0]["width"]
+        del old_data["entities"][0]["height"]
+        old_entity = Diagram.from_dict(old_data).entities[0]
+        self.assertEqual(old_entity.width, 250)
+        self.assertIsNone(old_entity.height)
+        self.assertEqual(card_height(old_entity), minimum_card_height(old_entity))
+
+    def test_entity_size_controls_relationship_endpoints(self):
+        source = Entity(x=10, y=20, width=400, height=170)
+        target = Entity(x=600, y=100, width=180, height=120)
+        app = ModelerApp.__new__(ModelerApp)
+        app.zoom = 1
+        self.assertEqual(app._relation_points(source, target), (410, 105, 600, 160))
+        source.attributes.extend(Attribute(name=f"column_{i}") for i in range(8))
+        self.assertGreater(card_height(source), source.height)
 
     def test_import_maps_composite_foreign_key_and_avoids_overlap(self):
         tables = [
