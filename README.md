@@ -4,7 +4,7 @@ Schema Studio is a desktop editor for drawing database models. You can create en
 
 ## Download for Windows
 
-After a release is published, download `SchemaStudio.exe` from this repository's **Releases** page and double-click it to start. Python is not required to run the executable. To import a PostgreSQL schema, you also need the PostgreSQL client library as described below.
+Download [SchemaStudio.exe](https://github.com/Alick-Cam/schema-studio/releases/latest/download/SchemaStudio.exe) from GitHub and double-click it to start. Python is not required to run the executable. To import a PostgreSQL schema, you also need the PostgreSQL client library as described below.
 
 ## Get started
 
