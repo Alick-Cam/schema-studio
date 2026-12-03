@@ -45,4 +45,8 @@ python -m pip install -r requirements-build.txt
 ./scripts/build_windows.ps1
 ```
 
-The executable is created at `dist/SchemaStudio.exe`. The GitHub Actions release workflow runs the tests, builds this executable on Windows, and attaches it to a GitHub Release when you push a version tag such as `v0.1.0`. Push the source and workflow to GitHub before pushing the tag.
+The executable is created at `dist/SchemaStudio.exe`. The GitHub Actions release workflow runs the tests, builds this executable on Windows, and attaches it and the license to a GitHub Release when you push a version tag such as `v0.1.0`. Push the source and workflow to GitHub before pushing the tag.
+
+## License
+
+Schema Studio is currently free and open source under the [MIT License](LICENSE). You can also read the license in the app under **Help > License**. The copyright holder may choose different terms for future releases. Versions already distributed under MIT remain available under their MIT terms.

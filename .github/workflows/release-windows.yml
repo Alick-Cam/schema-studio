@@ -27,4 +27,4 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME dist/SchemaStudio.exe --verify-tag --generate-notes
+        run: gh release create $env:GITHUB_REF_NAME dist/SchemaStudio.exe LICENSE --verify-tag --generate-notes

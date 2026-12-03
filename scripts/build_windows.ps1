@@ -8,8 +8,9 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 $venvPython = Join-Path $repoRoot '.venv/Scripts/python.exe'
 $python = if (Test-Path $venvPython) { $venvPython } else { 'python' }
+$licenseData = (Join-Path $repoRoot 'LICENSE') + ':.'
 
-& $python -m PyInstaller --noconfirm --clean --onefile --windowed --name SchemaStudio --distpath dist --workpath build/pyinstaller --specpath build app.py
+& $python -m PyInstaller --noconfirm --clean --onefile --windowed --name SchemaStudio --add-data $licenseData --distpath dist --workpath build/pyinstaller --specpath build app.py
 if ($LASTEXITCODE -ne 0) {
     throw 'PyInstaller build failed.'
 }

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from model import Attribute, Diagram, Entity, Relationship
 from postgres_import import import_postgres
@@ -239,7 +239,20 @@ class ModelerApp:
                                ("Delete selected", self.delete_selected)):
             edit_menu.add_command(label=label, command=command)
         menu.add_cascade(label="Edit", menu=edit_menu)
+        help_menu = tk.Menu(menu, tearoff=False)
+        help_menu.add_command(label="License", command=self.show_license)
+        menu.add_cascade(label="Help", menu=help_menu)
         self.root.config(menu=menu)
+
+    def show_license(self) -> None:
+        window = tk.Toplevel(self.root)
+        window.title("MIT License")
+        window.geometry("680x440")
+        window.transient(self.root)
+        text = scrolledtext.ScrolledText(window, wrap="word", padx=12, pady=12)
+        text.pack(fill="both", expand=True)
+        text.insert("1.0", Path(__file__).resolve().with_name("LICENSE").read_text(encoding="utf-8"))
+        text.configure(state="disabled")
 
     def _bind_shortcuts(self) -> None:
         self.root.bind_all("<Control-s>", lambda _e: self.save_model())
