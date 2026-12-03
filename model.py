@@ -31,6 +31,7 @@ class Entity:
     x: float = 0
     y: float = 0
     width: float = 250
+    auto_width: bool = False
     height: float | None = None
     attributes: list[Attribute] = field(default_factory=list)
     note: str = ""

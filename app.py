@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from layout import auto_layout as arrange_diagram, bridged_segment, segment_crossing
@@ -13,7 +15,6 @@ from model import Attribute, Diagram, Entity, Relationship
 from postgres_import import import_postgres
 
 
-CARD_WIDTH = 250
 MIN_CARD_WIDTH = 180
 HEADER_HEIGHT = 38
 ROW_HEIGHT = 23
@@ -137,6 +138,7 @@ class ImportDialog(tk.Toplevel):
             messagebox.showerror("PostgreSQL import failed", str(exc), parent=self)
             return
         self.vars["password"].set("")
+        self.parent_app.size_imported_diagram(diagram)
         self.parent_app.replace_diagram(diagram)
         self.destroy()
         messagebox.showinfo("Import complete", f"Imported {len(diagram.entities)} tables and "
@@ -173,6 +175,11 @@ class ModelerApp:
         self.palette_drag = False
         self.undo_stack: list[str] = []
         self.redo_stack: list[str] = []
+        self.header_font = tkfont.Font(root=root, family="Segoe UI", size=11, weight="bold")
+        self.attribute_font = tkfont.Font(root=root, family="Segoe UI", size=9)
+        self.type_font = tkfont.Font(root=root, family="Segoe UI", size=8)
+        self.font_cache = {(11, "bold"): self.header_font, (9, "normal"): self.attribute_font,
+                           (8, "normal"): self.type_font}
         self._build_ui()
         self._bind_shortcuts()
         self.render()
@@ -385,6 +392,25 @@ class ModelerApp:
     def _screen(self, x: float, y: float) -> tuple[float, float]:
         return x * self.zoom, y * self.zoom
 
+    def preferred_card_width(self, entity: Entity) -> int:
+        heading_width = 45 + self.header_font.measure(entity.display_name)
+        attribute_width = max((62 + self.attribute_font.measure(attr.name) +
+                               self.type_font.measure(attr.data_type)
+                               for attr in entity.attributes), default=0)
+        return max(MIN_CARD_WIDTH, math.ceil(max(heading_width, attribute_width)))
+
+    def size_imported_diagram(self, diagram: Diagram) -> None:
+        next_y = 60
+        for start in range(0, len(diagram.entities), 4):
+            row = diagram.entities[start:start + 4]
+            next_x = 60
+            for entity in row:
+                entity.auto_width = True
+                entity.width = self.preferred_card_width(entity)
+                entity.x, entity.y = next_x, next_y
+                next_x += entity.width + 60
+            next_y += max(card_height(entity) for entity in row) + 90
+
     @staticmethod
     def _entity_anchor(entity: Entity, toward: tuple[float, float]) -> tuple[float, float]:
         height = card_height(entity)
@@ -464,8 +490,10 @@ class ModelerApp:
         while name in names:
             name = f"{base} {number}"
             number += 1
-        entity = Entity(name=name, x=max(0, x - CARD_WIDTH / 2), y=max(0, y - 35))
+        entity = Entity(name=name, y=max(0, y - 35), auto_width=True)
         entity.attributes.append(Attribute(name="id", data_type="integer", nullable=False, primary_key=True))
+        entity.width = self.preferred_card_width(entity)
+        entity.x = max(0, x - entity.width / 2)
         self.diagram.entities.append(entity)
         self.selected_entity = entity.id
         self.selected_relationship = None
@@ -567,6 +595,8 @@ class ModelerApp:
                 x, y = self._world(event)
                 start_x, start_y, start_width, start_height = self.resize_origin
                 entity.width = max(MIN_CARD_WIDTH, start_width + x - start_x)
+                if entity.width != start_width:
+                    entity.auto_width = False
                 entity.height = max(minimum_card_height(entity), start_height + y - start_y)
                 self.render(update_inspector=False)
                 self.canvas.configure(cursor="size_nw_se")
@@ -903,11 +933,36 @@ class ModelerApp:
                                         ey + py * size * 0.8 * offset,
                                         fill=color, width=2, tags=(tag,))
 
+    @staticmethod
+    def _fit_text(value: str, width: float, font: tkfont.Font) -> str:
+        if font.measure(value) <= width:
+            return value
+        ellipsis = "…"
+        if font.measure(ellipsis) > width:
+            return ""
+        low, high = 0, len(value)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if font.measure(value[:middle] + ellipsis) <= width:
+                low = middle
+            else:
+                high = middle - 1
+        return value[:low] + ellipsis
+
+    def _scaled_font(self, base_size: int, minimum: int, weight: str = "normal") -> tkfont.Font:
+        key = (max(minimum, int(base_size * self.zoom)), weight)
+        if key not in self.font_cache:
+            self.font_cache[key] = tkfont.Font(root=self.root, family="Segoe UI", size=key[0], weight=weight)
+        return self.font_cache[key]
+
     def _draw_entity(self, entity: Entity) -> None:
         x1, y1 = self._screen(entity.x, entity.y)
         x2, y2 = self._screen(entity.x + entity.width, entity.y + card_height(entity))
         header_y = y1 + HEADER_HEIGHT * self.zoom
         selected = entity.id == self.selected_entity
+        header_font = self._scaled_font(11, 8, "bold")
+        attribute_font = self._scaled_font(9, 7)
+        type_font = self._scaled_font(8, 7)
         tag = f"entity:{entity.id}"
         self.canvas.create_rectangle(x1 + 3, y1 + 4, x2 + 3, y2 + 4,
                                      fill="#dce5f0", outline="", tags=(tag,))
@@ -917,15 +972,13 @@ class ModelerApp:
         self.canvas.create_rectangle(x1, y1, x2, header_y, fill="#174b8c" if selected else "#315b90",
                                      outline="", tags=(tag,))
         self.canvas.create_text(x1 + 13 * self.zoom, y1 + 19 * self.zoom,
-                                text=entity.display_name[:max(8, int((entity.width - 45) / 8))],
+                                text=self._fit_text(entity.display_name, (entity.width - 45) * self.zoom, header_font),
                                 anchor="w", fill="white",
-                                font=("Segoe UI", max(8, int(11 * self.zoom)), "bold"), tags=(tag,))
+                                font=header_font, tags=(tag,))
         if not entity.attributes:
             self.canvas.create_text(x1 + 13 * self.zoom, header_y + 15 * self.zoom,
                                     text="No attributes", anchor="w", fill="#8a9ab0",
                                     font=("Segoe UI", max(7, int(9 * self.zoom))), tags=(tag,))
-        type_chars = max(6, min(14, int(entity.width * 0.32 / 6)))
-        name_chars = max(5, int((entity.width - 65 - type_chars * 6) / 7))
         for index, attr in enumerate(entity.attributes):
             y = header_y + (index + 0.5) * ROW_HEIGHT * self.zoom
             if index % 2 == 1:
@@ -936,10 +989,20 @@ class ModelerApp:
             self.canvas.create_text(x1 + 12 * self.zoom, y, text=marker, anchor="w",
                                     fill="#d69924" if attr.primary_key else "#9caabd",
                                     font=("Segoe UI", max(8, int(10 * self.zoom))), tags=(tag,))
-            self.canvas.create_text(x1 + 30 * self.zoom, y, text=attr.name[:name_chars], anchor="w",
-                                    fill="#27384f", font=("Segoe UI", max(7, int(9 * self.zoom))), tags=(tag,))
-            self.canvas.create_text(x2 - 10 * self.zoom, y, text=attr.data_type[:type_chars], anchor="e",
-                                    fill="#6e7f96", font=("Segoe UI", max(7, int(8 * self.zoom))), tags=(tag,))
+            available = max(0, (entity.width - 62) * self.zoom)
+            name_width = attribute_font.measure(attr.name)
+            type_width = type_font.measure(attr.data_type)
+            if name_width + type_width <= available:
+                name_limit, type_limit = name_width, type_width
+            else:
+                type_limit = min(type_width, max(45, available * 0.42))
+                name_limit = max(0, available - type_limit)
+            self.canvas.create_text(x1 + 30 * self.zoom, y,
+                                    text=self._fit_text(attr.name, name_limit, attribute_font), anchor="w",
+                                    fill="#27384f", font=attribute_font, tags=(tag,))
+            self.canvas.create_text(x2 - 10 * self.zoom, y,
+                                    text=self._fit_text(attr.data_type, type_limit, type_font), anchor="e",
+                                    fill="#6e7f96", font=type_font, tags=(tag,))
         cx = x2
         cy = y1 + 19 * self.zoom
         radius = 7 * self.zoom
@@ -996,7 +1059,10 @@ class ModelerApp:
             ttk.Label(group, text=label).pack(anchor="w", pady=(0, 2))
             ttk.Entry(group, textvariable=variable).pack(fill="x")
         def apply_details() -> None:
-            if not name_var.get().strip():
+            new_name = name_var.get().strip()
+            new_schema = schema_var.get().strip()
+            new_note = note_var.get().strip()
+            if not new_name:
                 messagebox.showerror("Entity name", "Enter an entity name.", parent=self.root)
                 return
             try:
@@ -1009,14 +1075,18 @@ class ModelerApp:
             if not math.isfinite(width) or not math.isfinite(height) or width < MIN_CARD_WIDTH or height < minimum_height:
                 messagebox.showerror("Entity size", f"Width must be at least {MIN_CARD_WIDTH} and height at least {minimum_height}.", parent=self.root)
                 return
-            changed = ((entity.name, entity.schema, entity.note, entity.width, card_height(entity)) !=
-                       (name_var.get().strip(), schema_var.get().strip(), note_var.get().strip(), width, height))
+            auto_width = entity.auto_width and width == entity.width
+            if auto_width:
+                width = self.preferred_card_width(replace(entity, name=new_name, schema=new_schema))
+            changed = ((entity.name, entity.schema, entity.note, entity.width, entity.auto_width, card_height(entity)) !=
+                       (new_name, new_schema, new_note, width, auto_width, height))
             if changed:
                 self._record()
-                entity.name = name_var.get().strip()
-                entity.schema = schema_var.get().strip()
-                entity.note = note_var.get().strip()
+                entity.name = new_name
+                entity.schema = new_schema
+                entity.note = new_note
                 entity.width = width
+                entity.auto_width = auto_width
                 if height != card_height(entity):
                     entity.height = height
                 self.render()
@@ -1048,6 +1118,8 @@ class ModelerApp:
         if dialog.result:
             self._record()
             entity.attributes.append(dialog.result)
+            if entity.auto_width:
+                entity.width = self.preferred_card_width(entity)
             self.render()
 
     def edit_attribute(self, tree: ttk.Treeview) -> None:
@@ -1063,6 +1135,8 @@ class ModelerApp:
         if dialog.result and dialog.result != old:
             self._record()
             entity.attributes[entity.attributes.index(old)] = dialog.result
+            if entity.auto_width:
+                entity.width = self.preferred_card_width(entity)
             self.render()
 
     def remove_attribute(self, tree: ttk.Treeview) -> None:
@@ -1072,6 +1146,8 @@ class ModelerApp:
             return
         self._record()
         entity.attributes = [a for a in entity.attributes if a.id != selected[0]]
+        if entity.auto_width:
+            entity.width = self.preferred_card_width(entity)
         for relation in self.diagram.relationships:
             relation.source_attributes = [i for i in relation.source_attributes if i != selected[0]]
             relation.target_attributes = [i for i in relation.target_attributes if i != selected[0]]

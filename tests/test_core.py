@@ -32,7 +32,7 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(loaded.relationships, [])
 
     def test_entity_size_persists_and_old_models_keep_automatic_height(self):
-        entity = Entity(name="orders", width=420, height=190,
+        entity = Entity(name="orders", width=420, auto_width=True, height=190,
                         attributes=[Attribute(name="id")])
         diagram = Diagram(entities=[entity])
         with TemporaryDirectory() as folder:
@@ -40,14 +40,37 @@ class ModelTests(unittest.TestCase):
             diagram.save(path)
             loaded = Diagram.load(path)
         self.assertEqual((loaded.entities[0].width, loaded.entities[0].height), (420, 190))
+        self.assertTrue(loaded.entities[0].auto_width)
 
         old_data = diagram.to_dict()
         del old_data["entities"][0]["width"]
         del old_data["entities"][0]["height"]
+        del old_data["entities"][0]["auto_width"]
         old_entity = Diagram.from_dict(old_data).entities[0]
         self.assertEqual(old_entity.width, 250)
+        self.assertFalse(old_entity.auto_width)
         self.assertIsNone(old_entity.height)
         self.assertEqual(card_height(old_entity), minimum_card_height(old_entity))
+
+    def test_default_width_fits_entity_name_and_attribute_details(self):
+        class FixedFont:
+            def __init__(self, character_width):
+                self.character_width = character_width
+
+            def measure(self, value):
+                return len(value) * self.character_width
+
+        app = ModelerApp.__new__(ModelerApp)
+        app.header_font = FixedFont(10)
+        app.attribute_font = FixedFont(8)
+        app.type_font = FixedFont(7)
+        entity = Entity(name="very_long_entity_name", attributes=[
+            Attribute(name="long_property_name", data_type="character varying(255)")])
+        width = app.preferred_card_width(entity)
+        self.assertGreaterEqual(width, 45 + app.header_font.measure(entity.display_name))
+        self.assertGreaterEqual(width, 62 + app.attribute_font.measure(entity.attributes[0].name) +
+                                app.type_font.measure(entity.attributes[0].data_type))
+        self.assertEqual(app._fit_text(entity.name, width - 45, app.header_font), entity.name)
 
     def test_entity_size_controls_relationship_endpoints(self):
         source = Entity(x=10, y=20, width=400, height=170)
