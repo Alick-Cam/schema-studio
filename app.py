@@ -1,0 +1,790 @@
+"""Local logical data modeler with a one-time PostgreSQL schema import."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from model import Attribute, Diagram, Entity, Relationship
+from postgres_import import import_postgres
+
+
+CARD_WIDTH = 250
+HEADER_HEIGHT = 38
+ROW_HEIGHT = 23
+CARD_PADDING = 15
+
+
+def card_height(entity: Entity) -> int:
+    return HEADER_HEIGHT + max(1, len(entity.attributes)) * ROW_HEIGHT + CARD_PADDING
+
+
+class AttributeDialog(tk.Toplevel):
+    def __init__(self, parent: tk.Misc, attribute: Attribute | None = None) -> None:
+        super().__init__(parent)
+        self.title("Edit attribute" if attribute else "Add attribute")
+        self.resizable(False, False)
+        self.result: Attribute | None = None
+        self.original = attribute
+        self.name = tk.StringVar(value=attribute.name if attribute else "")
+        self.data_type = tk.StringVar(value=attribute.data_type if attribute else "text")
+        self.default = tk.StringVar(value=attribute.default if attribute else "")
+        self.nullable = tk.BooleanVar(value=attribute.nullable if attribute else True)
+        self.primary = tk.BooleanVar(value=attribute.primary_key if attribute else False)
+        form = ttk.Frame(self, padding=16)
+        form.grid(sticky="nsew")
+        for row, (label, variable) in enumerate((("Name", self.name), ("Type", self.data_type), ("Default", self.default))):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=4)
+            ttk.Entry(form, textvariable=variable, width=35).grid(row=row, column=1, sticky="ew", padx=(12, 0), pady=4)
+        ttk.Checkbutton(form, text="Nullable", variable=self.nullable).grid(row=3, column=1, sticky="w", pady=3)
+        ttk.Checkbutton(form, text="Primary key", variable=self.primary).grid(row=4, column=1, sticky="w", pady=3)
+        actions = ttk.Frame(form)
+        actions.grid(row=5, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(actions, text="Save", command=self._save).pack(side="right", padx=(0, 8))
+        self.bind("<Return>", lambda _e: self._save())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.transient(parent)
+        self.grab_set()
+        self.wait_visibility()
+        self.focus_set()
+
+    def _save(self) -> None:
+        if not self.name.get().strip():
+            messagebox.showerror("Attribute name", "Enter an attribute name.", parent=self)
+            return
+        self.result = Attribute(
+            id=self.original.id if self.original else Attribute().id,
+            name=self.name.get().strip(), data_type=self.data_type.get().strip() or "text",
+            default=self.default.get().strip(), nullable=self.nullable.get(),
+            primary_key=self.primary.get(),
+        )
+        self.destroy()
+
+
+class ImportDialog(tk.Toplevel):
+    def __init__(self, parent: "ModelerApp") -> None:
+        super().__init__(parent.root)
+        self.parent_app = parent
+        self.title("Import PostgreSQL schema")
+        self.resizable(False, False)
+        self.vars = {
+            "host": tk.StringVar(value="localhost"),
+            "port": tk.StringVar(value="5432"),
+            "dbname": tk.StringVar(),
+            "user": tk.StringVar(),
+            "password": tk.StringVar(),
+            "sslmode": tk.StringVar(value="prefer"),
+            "schemas": tk.StringVar(),
+        }
+        frame = ttk.Frame(self, padding=18)
+        frame.grid(sticky="nsew")
+        labels = (
+            ("Host", "host"), ("Port", "port"), ("Database", "dbname"),
+            ("User", "user"), ("Password", "password"),
+            ("SSL mode", "sslmode"), ("Schemas (optional, comma separated)", "schemas"),
+        )
+        for row, (label, key) in enumerate(labels):
+            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=5)
+            if key == "sslmode":
+                widget = ttk.Combobox(frame, textvariable=self.vars[key], width=32,
+                                      values=("prefer", "require", "verify-ca", "verify-full", "disable"),
+                                      state="readonly")
+            else:
+                widget = ttk.Entry(frame, textvariable=self.vars[key], width=35,
+                                   show="•" if key == "password" else "")
+            widget.grid(row=row, column=1, sticky="ew", padx=(12, 0), pady=5)
+        note = "Imports tables, columns, primary keys and foreign keys once.\nThe connection closes after import; edits never change the database."
+        ttk.Label(frame, text=note, foreground="#55657a").grid(row=7, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.status = ttk.Label(frame, text="")
+        self.status.grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        actions = ttk.Frame(frame)
+        actions.grid(row=9, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side="right")
+        self.import_button = ttk.Button(actions, text="Import snapshot", command=self._import)
+        self.import_button.pack(side="right", padx=(0, 8))
+        self.transient(parent.root)
+        self.grab_set()
+        self.wait_visibility()
+        self.focus_set()
+
+    def _import(self) -> None:
+        values = {name: var.get().strip() for name, var in self.vars.items()}
+        if not values["dbname"] or not values["user"]:
+            messagebox.showerror("Missing connection details", "Enter a database and user.", parent=self)
+            return
+        if not values["port"].isdigit() or not 1 <= int(values["port"]) <= 65535:
+            messagebox.showerror("Invalid port", "Enter a port from 1 to 65535.", parent=self)
+            return
+        schemas = {part.strip() for part in values.pop("schemas").split(",") if part.strip()} or None
+        self.import_button.configure(state="disabled")
+        self.status.configure(text="Reading PostgreSQL catalog…")
+        self.update_idletasks()
+        try:
+            diagram = import_postgres(**values, schemas=schemas)
+        except Exception as exc:
+            self.status.configure(text="Import failed")
+            self.import_button.configure(state="normal")
+            messagebox.showerror("PostgreSQL import failed", str(exc), parent=self)
+            return
+        self.vars["password"].set("")
+        self.parent_app.replace_diagram(diagram)
+        self.destroy()
+        messagebox.showinfo("Import complete", f"Imported {len(diagram.entities)} tables and "
+                            f"{len(diagram.relationships)} foreign keys. The database connection is closed.",
+                            parent=self.parent_app.root)
+
+
+class ModelerApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("Schema Studio")
+        self.root.geometry("1380x850")
+        self.root.minsize(950, 600)
+        self.diagram = Diagram()
+        self.file_path: Path | None = None
+        self.dirty = False
+        self.selected_entity: str | None = None
+        self.selected_relationship: str | None = None
+        self.zoom = 1.0
+        self.drag_entity: str | None = None
+        self.drag_origin: tuple[float, float, float, float] | None = None
+        self.drag_snapshot: str | None = None
+        self.relation_start: str | None = None
+        self.relation_mode = False
+        self.preview_line: int | None = None
+        self.panning = False
+        self.palette_drag = False
+        self.undo_stack: list[str] = []
+        self.redo_stack: list[str] = []
+        self._build_ui()
+        self._bind_shortcuts()
+        self.render()
+
+    def _build_ui(self) -> None:
+        style = ttk.Style()
+        if "vista" in style.theme_names():
+            style.theme_use("vista")
+        self._make_menu()
+        toolbar = ttk.Frame(self.root, padding=(10, 7))
+        toolbar.pack(fill="x")
+        for label, command in (("New", self.new_model), ("Open", self.open_model),
+                               ("Save", self.save_model), ("Import PostgreSQL", self.import_schema),
+                               ("Add entity", self.add_entity), ("Add relationship", self.start_relationship)):
+            ttk.Button(toolbar, text=label, command=command).pack(side="left", padx=(0, 6))
+        ttk.Button(toolbar, text="−", width=3, command=lambda: self.set_zoom(self.zoom / 1.2)).pack(side="right", padx=2)
+        self.zoom_label = ttk.Label(toolbar, text="100%", width=5, anchor="center")
+        self.zoom_label.pack(side="right")
+        ttk.Button(toolbar, text="+", width=3, command=lambda: self.set_zoom(self.zoom * 1.2)).pack(side="right", padx=2)
+        ttk.Button(toolbar, text="Fit", command=self.fit_view).pack(side="right", padx=8)
+
+        body = ttk.PanedWindow(self.root, orient="horizontal")
+        body.pack(fill="both", expand=True)
+        left = ttk.Frame(body, width=220, padding=10)
+        body.add(left, weight=0)
+        ttk.Label(left, text="ELEMENTS", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(3, 12))
+        self.palette = ttk.Label(left, text="▦  Entity / table", padding=12, relief="solid", cursor="hand2")
+        self.palette.pack(fill="x")
+        self.palette.bind("<ButtonPress-1>", self._palette_press)
+        self.palette.bind("<ButtonRelease-1>", self._palette_release)
+        ttk.Label(left, text="Drag onto the canvas or click to add.", wraplength=185,
+                  foreground="#617187").pack(anchor="w", pady=(8, 20))
+        ttk.Label(left, text="MODEL", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
+        self.tree = ttk.Treeview(left, show="tree", selectmode="browse")
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self._tree_select)
+
+        canvas_frame = ttk.Frame(body)
+        body.add(canvas_frame, weight=1)
+        self.canvas = tk.Canvas(canvas_frame, bg="#f5f8fc", highlightthickness=0,
+                                xscrollincrement=1, yscrollincrement=1)
+        hbar = ttk.Scrollbar(canvas_frame, orient="horizontal", command=self.canvas.xview)
+        vbar = ttk.Scrollbar(canvas_frame, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(xscrollcommand=hbar.set, yscrollcommand=vbar.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        vbar.grid(row=0, column=1, sticky="ns")
+        hbar.grid(row=1, column=0, sticky="ew")
+        canvas_frame.rowconfigure(0, weight=1)
+        canvas_frame.columnconfigure(0, weight=1)
+        self.canvas.bind("<ButtonPress-1>", self._canvas_press)
+        self.canvas.bind("<B1-Motion>", self._canvas_motion)
+        self.canvas.bind("<ButtonRelease-1>", self._canvas_release)
+        self.canvas.bind("<Button-3>", self._context_menu)
+        self.canvas.bind("<Control-MouseWheel>", self._wheel_zoom)
+
+        self.inspector = ttk.Frame(body, width=285, padding=12)
+        body.add(self.inspector, weight=0)
+        self.inspector_header = ttk.Label(self.inspector, text="PROPERTIES", font=("Segoe UI", 10, "bold"))
+        self.inspector_header.pack(anchor="w", pady=(3, 12))
+        self.inspector_content = ttk.Frame(self.inspector)
+        self.inspector_content.pack(fill="both", expand=True)
+        self.status = ttk.Label(self.root, text="Ready", padding=(10, 5), anchor="w")
+        self.status.pack(fill="x")
+
+    def _make_menu(self) -> None:
+        menu = tk.Menu(self.root)
+        file_menu = tk.Menu(menu, tearoff=False)
+        for label, command in (("New", self.new_model), ("Open…", self.open_model),
+                               ("Save", self.save_model), ("Save as…", self.save_model_as),
+                               ("Import PostgreSQL…", self.import_schema)):
+            file_menu.add_command(label=label, command=command)
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self._exit)
+        menu.add_cascade(label="File", menu=file_menu)
+        edit_menu = tk.Menu(menu, tearoff=False)
+        for label, command in (("Undo", self.undo), ("Redo", self.redo),
+                               ("Add entity", self.add_entity), ("Add relationship", self.start_relationship),
+                               ("Delete selected", self.delete_selected)):
+            edit_menu.add_command(label=label, command=command)
+        menu.add_cascade(label="Edit", menu=edit_menu)
+        self.root.config(menu=menu)
+
+    def _bind_shortcuts(self) -> None:
+        self.root.bind_all("<Control-s>", lambda _e: self.save_model())
+        self.root.bind_all("<Control-o>", lambda _e: self.open_model())
+        self.root.bind_all("<Control-n>", lambda _e: self.new_model())
+        self.root.bind_all("<Control-z>", lambda _e: self.undo())
+        self.root.bind_all("<Control-y>", lambda _e: self.redo())
+        self.root.bind_all("<Delete>", lambda _e: self.delete_selected()
+                           if self.root.focus_get() == self.canvas else None)
+        self.root.bind_all("<Escape>", lambda _e: self._cancel_relation())
+        self.root.protocol("WM_DELETE_WINDOW", self._exit)
+
+    def _snapshot(self) -> str:
+        return json.dumps(self.diagram.to_dict(), ensure_ascii=False)
+
+    def _record(self, before: str | None = None) -> None:
+        self.undo_stack.append(before or self._snapshot())
+        self.undo_stack = self.undo_stack[-60:]
+        self.redo_stack.clear()
+        self.dirty = True
+
+    def undo(self) -> None:
+        if not self.undo_stack:
+            return
+        self.redo_stack.append(self._snapshot())
+        self.diagram = Diagram.from_dict(json.loads(self.undo_stack.pop()))
+        self.dirty = True
+        self.selected_entity = None
+        self.selected_relationship = None
+        self.render()
+
+    def redo(self) -> None:
+        if not self.redo_stack:
+            return
+        self.undo_stack.append(self._snapshot())
+        self.diagram = Diagram.from_dict(json.loads(self.redo_stack.pop()))
+        self.dirty = True
+        self.selected_entity = None
+        self.selected_relationship = None
+        self.render()
+
+    def _confirm_discard(self) -> bool:
+        return not self.dirty or messagebox.askyesno("Unsaved changes", "Discard unsaved model changes?", parent=self.root)
+
+    def _exit(self) -> None:
+        if self._confirm_discard():
+            self.root.destroy()
+
+    def new_model(self) -> None:
+        if not self._confirm_discard():
+            return
+        self.replace_diagram(Diagram())
+
+    def replace_diagram(self, diagram: Diagram) -> None:
+        self.diagram = diagram
+        self.file_path = None
+        self.dirty = bool(diagram.entities)
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.selected_entity = None
+        self.selected_relationship = None
+        self.render()
+        self.root.after(100, self.fit_view)
+
+    def open_model(self) -> None:
+        if not self._confirm_discard():
+            return
+        path = filedialog.askopenfilename(parent=self.root, title="Open model",
+                                          filetypes=[("Schema Studio model", "*.schema.json"), ("JSON", "*.json")])
+        if not path:
+            return
+        try:
+            diagram = Diagram.load(path)
+        except Exception as exc:
+            messagebox.showerror("Open failed", str(exc), parent=self.root)
+            return
+        self.replace_diagram(diagram)
+        self.file_path = Path(path)
+        self.dirty = False
+        self.render()
+
+    def save_model(self) -> None:
+        if not self.file_path:
+            self.save_model_as()
+            return
+        try:
+            self.diagram.save(self.file_path)
+            self.dirty = False
+            self.render()
+        except Exception as exc:
+            messagebox.showerror("Save failed", str(exc), parent=self.root)
+
+    def save_model_as(self) -> None:
+        path = filedialog.asksaveasfilename(parent=self.root, title="Save model",
+                                            defaultextension=".schema.json",
+                                            filetypes=[("Schema Studio model", "*.schema.json")])
+        if path:
+            self.file_path = Path(path)
+            self.save_model()
+
+    def import_schema(self) -> None:
+        if self._confirm_discard():
+            ImportDialog(self)
+
+    def _world(self, event) -> tuple[float, float]:
+        return self.canvas.canvasx(event.x) / self.zoom, self.canvas.canvasy(event.y) / self.zoom
+
+    def _screen(self, x: float, y: float) -> tuple[float, float]:
+        return x * self.zoom, y * self.zoom
+
+    def _tag_at(self, event) -> tuple[str | None, str | None]:
+        items = self.canvas.find_overlapping(self.canvas.canvasx(event.x) - 2,
+                                             self.canvas.canvasy(event.y) - 2,
+                                             self.canvas.canvasx(event.x) + 2,
+                                             self.canvas.canvasy(event.y) + 2)
+        for item in reversed(items):
+            for tag in self.canvas.gettags(item):
+                if tag.startswith("connector:"):
+                    return "connector", tag.split(":", 1)[1]
+                if tag.startswith("entity:"):
+                    return "entity", tag.split(":", 1)[1]
+                if tag.startswith("relation:"):
+                    return "relation", tag.split(":", 1)[1]
+        return None, None
+
+    def _palette_press(self, _event) -> None:
+        self.palette_drag = True
+
+    def _palette_release(self, event) -> None:
+        if not self.palette_drag:
+            return
+        self.palette_drag = False
+        x = event.x_root - self.canvas.winfo_rootx()
+        y = event.y_root - self.canvas.winfo_rooty()
+        if 0 <= x < self.canvas.winfo_width() and 0 <= y < self.canvas.winfo_height():
+            world_x = self.canvas.canvasx(x) / self.zoom
+            world_y = self.canvas.canvasy(y) / self.zoom
+            self.add_entity(world_x, world_y)
+        else:
+            self.add_entity()
+
+    def add_entity(self, x: float | None = None, y: float | None = None) -> None:
+        self._record()
+        if x is None or y is None:
+            x = self.canvas.canvasx(self.canvas.winfo_width() / 2) / self.zoom
+            y = self.canvas.canvasy(self.canvas.winfo_height() / 2) / self.zoom
+        names = {e.name for e in self.diagram.entities}
+        base = "New entity"
+        name = base
+        number = 2
+        while name in names:
+            name = f"{base} {number}"
+            number += 1
+        entity = Entity(name=name, x=max(0, x - CARD_WIDTH / 2), y=max(0, y - 35))
+        entity.attributes.append(Attribute(name="id", data_type="integer", nullable=False, primary_key=True))
+        self.diagram.entities.append(entity)
+        self.selected_entity = entity.id
+        self.selected_relationship = None
+        self.render()
+
+    def start_relationship(self) -> None:
+        self.relation_mode = True
+        self.relation_start = self.selected_entity
+        self.status.configure(text="Drag from an entity connector to another entity, or click the first entity then the second.")
+
+    def _cancel_relation(self) -> None:
+        self.relation_mode = False
+        self.relation_start = None
+        if self.preview_line:
+            self.canvas.delete(self.preview_line)
+            self.preview_line = None
+        self.render()
+
+    def _canvas_press(self, event) -> None:
+        self.canvas.focus_set()
+        kind, item_id = self._tag_at(event)
+        if kind == "connector":
+            self.relation_mode = True
+            self.relation_start = item_id
+            return
+        if self.relation_mode and not self.relation_start and kind == "entity":
+            self.relation_start = item_id
+            self.status.configure(text="Select the second entity to complete the relationship.")
+            return
+        if self.relation_start and kind == "entity" and item_id != self.relation_start:
+            self._add_relation(self.relation_start, item_id)
+            self.relation_mode = False
+            self.relation_start = None
+            return
+        if kind == "entity":
+            entity = self.diagram.entity(item_id)
+            if not entity:
+                return
+            self.selected_entity = item_id
+            self.selected_relationship = None
+            x, y = self._world(event)
+            self.drag_entity = item_id
+            self.drag_origin = (x, y, entity.x, entity.y)
+            self.drag_snapshot = self._snapshot()
+            self.render()
+        elif kind == "relation":
+            self.selected_entity = None
+            self.selected_relationship = item_id
+            self.render()
+        else:
+            self.selected_entity = None
+            self.selected_relationship = None
+            self.panning = True
+            self.canvas.scan_mark(event.x, event.y)
+            self.render()
+
+    def _canvas_motion(self, event) -> None:
+        if self.relation_start:
+            source = self.diagram.entity(self.relation_start)
+            if source:
+                if self.preview_line:
+                    self.canvas.delete(self.preview_line)
+                sx, sy = self._screen(source.x + CARD_WIDTH, source.y + HEADER_HEIGHT / 2)
+                self.preview_line = self.canvas.create_line(sx, sy, self.canvas.canvasx(event.x),
+                                                            self.canvas.canvasy(event.y), fill="#4677d4",
+                                                            width=2, dash=(5, 3), arrow=tk.LAST)
+            return
+        if self.drag_entity and self.drag_origin:
+            entity = self.diagram.entity(self.drag_entity)
+            if entity:
+                x, y = self._world(event)
+                start_x, start_y, entity_x, entity_y = self.drag_origin
+                entity.x = max(0, entity_x + x - start_x)
+                entity.y = max(0, entity_y + y - start_y)
+                self.render(update_inspector=False)
+        elif self.panning:
+            self.canvas.scan_dragto(event.x, event.y, gain=1)
+
+    def _canvas_release(self, event) -> None:
+        if self.relation_start:
+            kind, item_id = self._tag_at(event)
+            if kind in ("entity", "connector") and item_id != self.relation_start:
+                self._add_relation(self.relation_start, item_id)
+                self.relation_mode = False
+                self.relation_start = None
+            if self.preview_line:
+                self.canvas.delete(self.preview_line)
+                self.preview_line = None
+            self.render()
+        if self.drag_entity and self.drag_snapshot and self._snapshot() != self.drag_snapshot:
+            self._record(self.drag_snapshot)
+        self.drag_entity = None
+        self.drag_origin = None
+        self.drag_snapshot = None
+        self.panning = False
+
+    def _add_relation(self, source_id: str, target_id: str) -> None:
+        if not self.diagram.entity(source_id) or not self.diagram.entity(target_id):
+            return
+        self._record()
+        relation = Relationship(source_id=source_id, target_id=target_id,
+                                name=f"{self.diagram.entity(source_id).name} → {self.diagram.entity(target_id).name}")
+        self.diagram.relationships.append(relation)
+        self.selected_relationship = relation.id
+        self.selected_entity = None
+        self.render()
+
+    def _context_menu(self, event) -> None:
+        kind, item_id = self._tag_at(event)
+        if kind == "entity":
+            self.selected_entity = item_id
+            self.selected_relationship = None
+        menu = tk.Menu(self.root, tearoff=False)
+        x, y = self._world(event)
+        menu.add_command(label="Add entity here", command=lambda: self.add_entity(x, y))
+        if kind == "entity":
+            menu.add_command(label="Add attribute", command=self.add_attribute)
+            menu.add_command(label="Start relationship", command=self.start_relationship)
+            menu.add_separator()
+            menu.add_command(label="Delete entity", command=self.delete_selected)
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def delete_selected(self) -> None:
+        if self.selected_entity:
+            self._record()
+            self.diagram.remove_entity(self.selected_entity)
+            self.selected_entity = None
+        elif self.selected_relationship:
+            self._record()
+            self.diagram.relationships = [r for r in self.diagram.relationships
+                                          if r.id != self.selected_relationship]
+            self.selected_relationship = None
+        else:
+            return
+        self.render()
+
+    def _tree_select(self, _event) -> None:
+        selected = self.tree.selection()
+        if selected:
+            self.selected_entity = selected[0]
+            self.selected_relationship = None
+            self.render(update_tree=False)
+
+    def _wheel_zoom(self, event) -> None:
+        self.set_zoom(self.zoom * (1.12 if event.delta > 0 else 1 / 1.12))
+
+    def set_zoom(self, value: float) -> None:
+        self.zoom = max(0.35, min(2.5, value))
+        self.render(update_inspector=False)
+
+    def fit_view(self) -> None:
+        if not self.diagram.entities:
+            self.canvas.xview_moveto(0)
+            self.canvas.yview_moveto(0)
+            return
+        max_x = max(e.x + CARD_WIDTH for e in self.diagram.entities) + 80
+        max_y = max(e.y + card_height(e) for e in self.diagram.entities) + 80
+        self.zoom = max(0.35, min(1.3, self.canvas.winfo_width() / max_x,
+                                  self.canvas.winfo_height() / max_y))
+        self.render(update_inspector=False)
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
+
+    def render(self, *, update_inspector: bool = True, update_tree: bool = True) -> None:
+        self.canvas.delete("all")
+        extent_x = max((e.x + CARD_WIDTH for e in self.diagram.entities), default=1400) + 400
+        extent_y = max((e.y + card_height(e) for e in self.diagram.entities), default=900) + 400
+        width = max(1400, extent_x) * self.zoom
+        height = max(900, extent_y) * self.zoom
+        step = max(16, int(24 * self.zoom))
+        for x in range(0, int(width), step):
+            self.canvas.create_line(x, 0, x, height, fill="#eaf0f7")
+        for y in range(0, int(height), step):
+            self.canvas.create_line(0, y, width, y, fill="#eaf0f7")
+        self.canvas.configure(scrollregion=(0, 0, width, height))
+        for relation in self.diagram.relationships:
+            source = self.diagram.entity(relation.source_id)
+            target = self.diagram.entity(relation.target_id)
+            if not source or not target:
+                continue
+            sx, sy, tx, ty = self._relation_points(source, target)
+            color = "#2563c9" if relation.id == self.selected_relationship else "#7b8ca5"
+            tag = f"relation:{relation.id}"
+            self.canvas.create_line(sx, sy, tx, ty, fill=color, width=3 if relation.id == self.selected_relationship else 2,
+                                    arrow=tk.LAST, smooth=True, tags=(tag,))
+            mid_x, mid_y = (sx + tx) / 2, (sy + ty) / 2
+            if relation.name:
+                self.canvas.create_text(mid_x, mid_y - 9, text=relation.name[:28],
+                                        fill="#52657f", font=("Segoe UI", max(8, int(9 * self.zoom))), tags=(tag,))
+        for entity in self.diagram.entities:
+            self._draw_entity(entity)
+        if not self.diagram.entities:
+            self.canvas.create_text(self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2,
+                                    text="Add an entity or import a PostgreSQL schema to begin",
+                                    fill="#71849d", font=("Segoe UI", 14))
+        if update_tree:
+            self._refresh_tree()
+        if update_inspector:
+            self._refresh_inspector()
+        self.zoom_label.configure(text=f"{int(self.zoom * 100)}%")
+        self.root.title(f"Schema Studio — {self.diagram.title}{' *' if self.dirty else ''}")
+        self.status.configure(text=f"{len(self.diagram.entities)} entities  •  {len(self.diagram.relationships)} relationships"
+                              + (f"  •  {self.diagram.imported_from}" if self.diagram.imported_from else ""))
+
+    def _relation_points(self, source: Entity, target: Entity) -> tuple[float, float, float, float]:
+        scx = source.x + CARD_WIDTH / 2
+        tcx = target.x + CARD_WIDTH / 2
+        if scx <= tcx:
+            sx = source.x + CARD_WIDTH
+            tx = target.x
+        else:
+            sx = source.x
+            tx = target.x + CARD_WIDTH
+        sy = source.y + card_height(source) / 2
+        ty = target.y + card_height(target) / 2
+        sx, sy = self._screen(sx, sy)
+        tx, ty = self._screen(tx, ty)
+        return sx, sy, tx, ty
+
+    def _draw_entity(self, entity: Entity) -> None:
+        x1, y1 = self._screen(entity.x, entity.y)
+        x2, y2 = self._screen(entity.x + CARD_WIDTH, entity.y + card_height(entity))
+        header_y = y1 + HEADER_HEIGHT * self.zoom
+        selected = entity.id == self.selected_entity
+        tag = f"entity:{entity.id}"
+        self.canvas.create_rectangle(x1 + 3, y1 + 4, x2 + 3, y2 + 4,
+                                     fill="#dce5f0", outline="", tags=(tag,))
+        self.canvas.create_rectangle(x1, y1, x2, y2, fill="#ffffff",
+                                     outline="#2e6dd8" if selected else "#b9c9dc",
+                                     width=2 if selected else 1, tags=(tag,))
+        self.canvas.create_rectangle(x1, y1, x2, header_y, fill="#174b8c" if selected else "#315b90",
+                                     outline="", tags=(tag,))
+        self.canvas.create_text(x1 + 13 * self.zoom, y1 + 19 * self.zoom,
+                                text=entity.display_name[:32], anchor="w", fill="white",
+                                font=("Segoe UI", max(8, int(11 * self.zoom)), "bold"), tags=(tag,))
+        if not entity.attributes:
+            self.canvas.create_text(x1 + 13 * self.zoom, header_y + 15 * self.zoom,
+                                    text="No attributes", anchor="w", fill="#8a9ab0",
+                                    font=("Segoe UI", max(7, int(9 * self.zoom))), tags=(tag,))
+        for index, attr in enumerate(entity.attributes):
+            y = header_y + (index + 0.5) * ROW_HEIGHT * self.zoom
+            if index % 2 == 1:
+                self.canvas.create_rectangle(x1 + 1, header_y + index * ROW_HEIGHT * self.zoom,
+                                             x2 - 1, header_y + (index + 1) * ROW_HEIGHT * self.zoom,
+                                             fill="#f6f9fd", outline="", tags=(tag,))
+            marker = "◆" if attr.primary_key else "·"
+            self.canvas.create_text(x1 + 12 * self.zoom, y, text=marker, anchor="w",
+                                    fill="#d69924" if attr.primary_key else "#9caabd",
+                                    font=("Segoe UI", max(8, int(10 * self.zoom))), tags=(tag,))
+            self.canvas.create_text(x1 + 30 * self.zoom, y, text=attr.name[:23], anchor="w",
+                                    fill="#27384f", font=("Segoe UI", max(7, int(9 * self.zoom))), tags=(tag,))
+            self.canvas.create_text(x2 - 10 * self.zoom, y, text=attr.data_type[:14], anchor="e",
+                                    fill="#6e7f96", font=("Segoe UI", max(7, int(8 * self.zoom))), tags=(tag,))
+        cx = x2
+        cy = y1 + 19 * self.zoom
+        radius = 7 * self.zoom
+        self.canvas.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
+                                fill="#ffffff", outline="#2e6dd8", width=2,
+                                tags=(f"connector:{entity.id}",))
+
+    def _refresh_tree(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for entity in self.diagram.entities:
+            self.tree.insert("", "end", iid=entity.id, text=entity.display_name)
+        if self.selected_entity and self.tree.exists(self.selected_entity):
+            self.tree.selection_set(self.selected_entity)
+
+    def _refresh_inspector(self) -> None:
+        for widget in self.inspector_content.winfo_children():
+            widget.destroy()
+        if self.selected_entity:
+            entity = self.diagram.entity(self.selected_entity)
+            if entity:
+                self._entity_inspector(entity)
+                return
+        if self.selected_relationship:
+            relation = next((r for r in self.diagram.relationships if r.id == self.selected_relationship), None)
+            if relation:
+                self._relationship_inspector(relation)
+                return
+        ttk.Label(self.inspector_content, text="Select an entity or relationship\nto edit its properties.",
+                  foreground="#66788f").pack(anchor="w")
+        ttk.Label(self.inspector_content,
+                  text="Tip: drag an entity to move it. Drag its blue connector to another entity to link them.",
+                  wraplength=245, foreground="#66788f").pack(anchor="w", pady=(20, 0))
+
+    def _entity_inspector(self, entity: Entity) -> None:
+        ttk.Label(self.inspector_content, text="ENTITY", foreground="#617187").pack(anchor="w")
+        name_var = tk.StringVar(value=entity.name)
+        schema_var = tk.StringVar(value=entity.schema)
+        note_var = tk.StringVar(value=entity.note)
+        for label, variable in (("Name", name_var), ("Schema", schema_var), ("Note", note_var)):
+            ttk.Label(self.inspector_content, text=label).pack(anchor="w", pady=(10, 2))
+            ttk.Entry(self.inspector_content, textvariable=variable).pack(fill="x")
+        def apply_details() -> None:
+            if not name_var.get().strip():
+                messagebox.showerror("Entity name", "Enter an entity name.", parent=self.root)
+                return
+            changed = (entity.name, entity.schema, entity.note) != (name_var.get().strip(), schema_var.get().strip(), note_var.get().strip())
+            if changed:
+                self._record()
+                entity.name = name_var.get().strip()
+                entity.schema = schema_var.get().strip()
+                entity.note = note_var.get().strip()
+                self.render()
+        ttk.Button(self.inspector_content, text="Apply details", command=apply_details).pack(anchor="e", pady=(10, 20))
+        ttk.Label(self.inspector_content, text="ATTRIBUTES", foreground="#617187").pack(anchor="w")
+        attributes = ttk.Treeview(self.inspector_content, columns=("type",), show="tree headings", height=10)
+        attributes.heading("#0", text="Name")
+        attributes.heading("type", text="Type")
+        attributes.column("#0", width=125)
+        attributes.column("type", width=100)
+        attributes.pack(fill="both", expand=True, pady=(8, 8))
+        for attr in entity.attributes:
+            attributes.insert("", "end", iid=attr.id, text=("◆ " if attr.primary_key else "") + attr.name,
+                              values=(attr.data_type,))
+        attributes.bind("<Double-1>", lambda _e: self.edit_attribute(attributes))
+        actions = ttk.Frame(self.inspector_content)
+        actions.pack(fill="x")
+        ttk.Button(actions, text="Add", command=self.add_attribute).pack(side="left")
+        ttk.Button(actions, text="Edit", command=lambda: self.edit_attribute(attributes)).pack(side="left", padx=4)
+        ttk.Button(actions, text="Remove", command=lambda: self.remove_attribute(attributes)).pack(side="left")
+        ttk.Button(self.inspector_content, text="Delete entity", command=self.delete_selected).pack(anchor="w", pady=(24, 0))
+
+    def add_attribute(self) -> None:
+        entity = self.diagram.entity(self.selected_entity or "")
+        if not entity:
+            return
+        dialog = AttributeDialog(self.root)
+        self.root.wait_window(dialog)
+        if dialog.result:
+            self._record()
+            entity.attributes.append(dialog.result)
+            self.render()
+
+    def edit_attribute(self, tree: ttk.Treeview) -> None:
+        entity = self.diagram.entity(self.selected_entity or "")
+        selected = tree.selection()
+        if not entity or not selected:
+            return
+        old = next((a for a in entity.attributes if a.id == selected[0]), None)
+        if not old:
+            return
+        dialog = AttributeDialog(self.root, old)
+        self.root.wait_window(dialog)
+        if dialog.result and dialog.result != old:
+            self._record()
+            entity.attributes[entity.attributes.index(old)] = dialog.result
+            self.render()
+
+    def remove_attribute(self, tree: ttk.Treeview) -> None:
+        entity = self.diagram.entity(self.selected_entity or "")
+        selected = tree.selection()
+        if not entity or not selected:
+            return
+        self._record()
+        entity.attributes = [a for a in entity.attributes if a.id != selected[0]]
+        for relation in self.diagram.relationships:
+            relation.source_attributes = [i for i in relation.source_attributes if i != selected[0]]
+            relation.target_attributes = [i for i in relation.target_attributes if i != selected[0]]
+        self.render()
+
+    def _relationship_inspector(self, relation: Relationship) -> None:
+        ttk.Label(self.inspector_content, text="RELATIONSHIP", foreground="#617187").pack(anchor="w")
+        source = self.diagram.entity(relation.source_id)
+        target = self.diagram.entity(relation.target_id)
+        ttk.Label(self.inspector_content,
+                  text=f"{source.display_name if source else '?'}  →  {target.display_name if target else '?'}",
+                  wraplength=250).pack(anchor="w", pady=(10, 15))
+        ttk.Label(self.inspector_content, text="Name").pack(anchor="w")
+        name = tk.StringVar(value=relation.name)
+        ttk.Entry(self.inspector_content, textvariable=name).pack(fill="x", pady=(2, 8))
+        def apply_name() -> None:
+            if relation.name != name.get().strip():
+                self._record()
+                relation.name = name.get().strip()
+                self.render()
+        ttk.Button(self.inspector_content, text="Apply name", command=apply_name).pack(anchor="e")
+        if relation.source_attributes:
+            ttk.Label(self.inspector_content, text=f"Mapped columns: {len(relation.source_attributes)}",
+                      foreground="#617187").pack(anchor="w", pady=(18, 0))
+        ttk.Button(self.inspector_content, text="Delete relationship",
+                   command=self.delete_selected).pack(anchor="w", pady=(25, 0))
+
+
+def main() -> None:
+    root = tk.Tk()
+    ModelerApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,48 @@
+# Schema Studio
+
+Schema Studio is a desktop editor for drawing database models. You can create entities (tables), add attributes (columns), connect entities with relationships, or start from a snapshot of a PostgreSQL database.
+
+## Download for Windows
+
+After a release is published, download `SchemaStudio.exe` from this repository's **Releases** page and double-click it to start. Python is not required to run the executable. To import a PostgreSQL schema, you also need the PostgreSQL client library as described below.
+
+## Get started
+
+To run from source:
+
+1. Install Python 3.10 or later with Tkinter. Schema Studio's editor uses only the Python standard library.
+2. On Windows, double-click `start_modeler.bat`. Alternatively, open a terminal in this folder and run:
+
+   ```powershell
+   python app.py
+   ```
+
+3. Click **Entity / table** in the left pane to add an entity, or drag it onto the canvas to place it. A new entity starts with an `id` primary-key attribute.
+4. Select the entity and use the **Properties** pane on the right to change its name, schema, or note. Click **Apply details** to keep those changes. Use **Add**, **Edit**, or **Remove** under **Attributes** to manage columns. Double-click an attribute to edit it.
+5. Add another entity, then drag the small connector on one entity's header to the other to create a relationship. You can also click **Add relationship** and select the two entities. Select a relationship to rename or delete it in the **Properties** pane.
+6. Choose **File > Save** (or press Ctrl+S) to save your model. Choose **File > Open** (or press Ctrl+O) to reopen it later.
+
+Drag entity cards to rearrange the diagram. Use **Fit** or the zoom buttons to adjust the view. Ctrl+Z and Ctrl+Y undo and redo edits.
+
+## Import a PostgreSQL schema
+
+Choose **File > Import PostgreSQL** and enter the host, port, database, user, password, SSL mode, and optional schema names. Schema Studio imports tables and their columns, data types, nullability, defaults, primary keys, and foreign-key relationships. Save the resulting diagram with **File > Save**.
+
+Import requires the PostgreSQL client library (`libpq.dll` on Windows). Install PostgreSQL client tools, or set `LIBPQ_PATH` to the library's full path if the app cannot find it. Import reads the database in a read-only transaction and closes the connection afterward. Model edits do not change the database, and the password is not saved in the model file.
+
+Import creates a new diagram from a one-time snapshot. To refresh it, import again; Schema Studio does not merge the latest database state with edits in an existing model. Import covers ordinary and partitioned tables in non-system schemas. It does not import views, check constraints, or indexes other than primary keys.
+
+## Model file format
+
+Schema Studio saves models as UTF-8 JSON files with the `.schema.json` extension, for example `shop.schema.json`. The file contains the diagram title, entities and their attributes and positions, relationships, and a `format_version` field (currently `1`). Use **File > Save as** to choose a different file name or location.
+
+## Build and publish the Windows executable
+
+On Windows, install the build dependency and run the build script:
+
+```powershell
+python -m pip install -r requirements-build.txt
+./scripts/build_windows.ps1
+```
+
+The executable is created at `dist/SchemaStudio.exe`. The GitHub Actions release workflow runs the tests, builds this executable on Windows, and attaches it to a GitHub Release when you push a version tag such as `v0.1.0`. Push the source and workflow to GitHub before pushing the tag.

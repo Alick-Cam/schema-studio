@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.schema.json.tmp
+/research/
+.venv/
+build/
+dist/
